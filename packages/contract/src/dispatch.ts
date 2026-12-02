@@ -91,6 +91,9 @@ export const dispatchSchema = z.object({
   intent: dispatchIntentSchema.optional(),
   /** Absent on the root; present on every dispatched child. */
   parentRunId: z.string().optional(),
+  /** The parent's step that was running when it dispatched this child — the graph hangs the child
+   *  under that node. Absent on older records; the cockpit then falls back to timing. */
+  parentStepId: z.string().max(200).optional(),
   /** What this task is for. Absent = `implement`. */
   kind: dispatchKindSchema.optional(),
   /** For a `review` task: the run ids or branches it reviews. */
