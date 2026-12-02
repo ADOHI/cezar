@@ -56,7 +56,7 @@ export type NavItem = {
  */
 export const NAV_ITEMS: NavItem[] = [
   { to: '/', label: 'Now', icon: CircleDotIcon, match: ['/'], badge: 'needs-you' },
-  { to: '/tasks', label: 'Tasks', icon: ListChecksIcon, match: ['/tasks', '/compare'], badge: 'tasks-unread' },
+  { to: '/tasks', label: 'Tasks', icon: ListChecksIcon, match: ['/tasks', '/task-graph', '/compare'], badge: 'tasks-unread' },
   { to: '/inbox', label: 'Inbox', icon: InboxIcon, match: ['/inbox'], badge: 'inbox-count', inbox: true, group: 'workspace' },
   { to: '/git', label: 'Git', icon: GitBranchIcon, match: ['/git'] },
   { to: '/github', label: 'GitHub', icon: GithubIcon, match: ['/github'], forge: true },

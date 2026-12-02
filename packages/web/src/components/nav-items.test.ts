@@ -12,6 +12,7 @@ describe('activeNavPath', () => {
     // Tasks owns the table *and* every task surface (spec: "clicking a row opens
     // /tasks/:id with Tasks still active").
     ['/tasks', '/tasks'],
+    ['/task-graph', '/tasks'],
     ['/tasks/abc123', '/tasks'],
     ['/tasks/abc123/changes', '/tasks'],
     ['/tasks/abc123/files', '/tasks'],

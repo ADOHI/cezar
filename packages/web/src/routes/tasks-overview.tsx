@@ -342,8 +342,7 @@ export function TasksOverview({
   return (
     <LiveNowProvider intervalMs={AGE_TICK_MS} now={now}>
     <div data-route="tasks" className="flex min-h-full flex-col">
-      {/* Below `md` the shell's top bar already says "Tasks", so the header shrinks to the
-          Active/Archived switch alone — the only way to reach (and restore) archived tasks there. */}
+      {/* Below `md` the shell's top bar already says "Tasks". */}
       <header
         data-slot="tasks-header"
         className="sticky top-0 z-10 flex h-12 shrink-0 items-center gap-3 border-b border-border bg-background px-3 md:h-14 md:px-5"
@@ -358,6 +357,12 @@ export function TasksOverview({
             Archived
           </OverviewTab>
         </div>
+        <Button asChild variant="outline" size="sm">
+          <Link to="/task-graph">
+            <WorkflowIcon aria-hidden="true" />
+            Graph
+          </Link>
+        </Button>
         <div className="flex-1" />
         {/* Count-gated, like the broom beside it: offered only while there is unread history to
             clear (#unread-done-items). Archived runs are never unread, so this only ever lights

@@ -1,6 +1,6 @@
 import type { ApiRun, WorkflowGraph } from '@open-mercato/cezar-api-client'
 
-import { buildTaskTree, type TaskTreeNode } from './task-tree'
+import { buildTaskTree, flattenTaskTree, type TaskTreeInput, type TaskTreeNode } from './task-tree'
 
 /**
  * Dispatched child tasks, grouped under the graph node that dispatched them (fork feature: child
@@ -47,12 +47,46 @@ function anchorNode(steps: ParentRun['steps'], nodeIds: readonly string[], child
 export const CHILD_CARD_WIDTH = 220
 const SLOT = 240
 const ROW = 140
+const BAND_GAP = 40
 
-export interface PlacedChild<T> {
+interface PlacedTask<T, ParentId> {
   run: T
-  /** The graph node or child task this one hangs from. */
-  parentId: string
+  parentId: ParentId
   position: { x: number; y: number }
+}
+
+export type PlacedChild<T> = PlacedTask<T, string>
+
+interface MeasuredTree<T> {
+  run: T
+  children: MeasuredTree<T>[]
+  width: number
+  height: number
+}
+
+function measureTree<T extends TaskTreeInput>(tree: TaskTreeNode<T>): MeasuredTree<T> {
+  const children = tree.children.map(measureTree)
+  return {
+    run: tree.run,
+    children,
+    width: Math.max(1, children.reduce((sum, child) => sum + child.width, 0)),
+    height: 1 + children.reduce((max, child) => Math.max(max, child.height), 0),
+  }
+}
+
+function placeTree<T extends TaskTreeInput, RootParent extends string | undefined>(
+  tree: MeasuredTree<T>,
+  parentId: RootParent | string,
+  left: number,
+  top: number,
+  placed: PlacedTask<T, RootParent | string>[],
+) {
+  placed.push({ run: tree.run, parentId, position: { x: left + ((tree.width - 1) * SLOT) / 2, y: top } })
+  let x = left
+  for (const child of tree.children) {
+    placeTree(child, tree.run.id, x, top + ROW, placed)
+    x += child.width * SLOT
+  }
 }
 
 /**
@@ -65,24 +99,47 @@ export function layoutChildTasks<T extends ChildRun>(
   anchorAt: (nodeId: string) => { x: number; y: number; width: number } | undefined,
 ): PlacedChild<T>[] {
   const placed: PlacedChild<T>[] = []
-  const width = (t: TaskTreeNode<T>): number => Math.max(1, t.children.reduce((sum, c) => sum + width(c), 0))
-  const place = (t: TaskTreeNode<T>, parentId: string, left: number, top: number) => {
-    placed.push({ run: t.run, parentId, position: { x: left + ((width(t) - 1) * SLOT) / 2, y: top } })
-    let x = left
-    for (const c of t.children) {
-      place(c, t.run.id, x, top + ROW)
-      x += width(c) * SLOT
-    }
-  }
   for (const [nodeId, roots] of byNode) {
     const at = anchorAt(nodeId)
     if (!at) continue
-    const total = roots.reduce((sum, r) => sum + width(r), 0)
+    const trees = roots.map(measureTree)
+    const total = trees.reduce((sum, tree) => sum + tree.width, 0)
     let x = at.x + at.width / 2 - CHILD_CARD_WIDTH / 2 - ((total - 1) * SLOT) / 2
-    for (const r of roots) {
-      place(r, nodeId, x, at.y + ROW)
-      x += width(r) * SLOT
+    for (const tree of trees) {
+      placeTree(tree, nodeId, x, at.y + ROW, placed)
+      x += tree.width * SLOT
     }
+  }
+  return placed
+}
+
+export function layoutTaskForest<T extends TaskTreeInput>(
+  runs: readonly T[],
+  columns: number,
+): PlacedTask<T, string | undefined>[] {
+  const roots = buildTaskTree(runs)
+  if (columns <= 1) {
+    return flattenTaskTree(roots).map(({ run, depth }, row) => ({
+      run,
+      parentId: depth === 0 ? undefined : run.dispatch?.parentRunId,
+      position: { x: 0, y: row * ROW },
+    }))
+  }
+
+  const placed: PlacedTask<T, string | undefined>[] = []
+  let usedSlots = 0
+  let bandTop = 0
+  let bandHeight = 0
+  for (const root of roots) {
+    const tree = measureTree(root)
+    if (usedSlots > 0 && usedSlots + tree.width > columns) {
+      bandTop += bandHeight * ROW + BAND_GAP
+      usedSlots = 0
+      bandHeight = 0
+    }
+    placeTree(tree, undefined, usedSlots * SLOT, bandTop, placed)
+    usedSlots += tree.width
+    bandHeight = Math.max(bandHeight, tree.height)
   }
   return placed
 }
