@@ -1968,14 +1968,13 @@ describe('notes tab', () => {
 })
 
 describe('preview tab', () => {
-  it("Preview is a deep-linkable tab in main's place — after Notes, opening nothing new in 5/6/7", () => {
+  it('Preview is the seventh tab and deep-links to its view, after Graph and Notes', () => {
     stubFetch()
     renderHeader(run('done'))
     const tabs = within(document.querySelector('[data-slot="run-tabs"]') as HTMLElement)
     expect(tabs.getByRole('link', { name: 'Preview' }).getAttribute('href')).toBe('/tasks/r1/preview')
     const names = tabs.getAllByRole('link').map((link) => link.textContent)
-    expect(names).toEqual(['Chat', 'Changes', 'Commits', 'Files', 'Notes', 'Preview', 'Assets'])
-    // Chat | Changes · Commits · Files | Notes · Preview · Assets: two hairlines.
+    expect(names).toEqual(['Chat', 'Changes', 'Commits', 'Files', 'Graph', 'Notes', 'Preview', 'Assets'])
     expect(tabs.getAllByRole('separator')).toHaveLength(2)
   })
 })

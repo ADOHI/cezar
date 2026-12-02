@@ -185,11 +185,13 @@ describe('views', () => {
     const { byId, on } = build(run('done'))
     byId.get('tab:2')?.perform()
     expect(on.navigate).toHaveBeenCalledWith('/tasks/r1/changes')
-    // Main's numbering: Notes lands before Preview (no Graph on this run).
+    // The run group starts with Graph, then Notes and Preview.
     byId.get('tab:5')?.perform()
-    expect(on.navigate).toHaveBeenCalledWith('/tasks/r1/notes')
+    expect(on.navigate).toHaveBeenLastCalledWith('/tasks/r1/graph')
     byId.get('tab:6')?.perform()
-    expect(on.navigate).toHaveBeenCalledWith('/tasks/r1/preview')
+    expect(on.navigate).toHaveBeenLastCalledWith('/tasks/r1/notes')
+    byId.get('tab:7')?.perform()
+    expect(on.navigate).toHaveBeenLastCalledWith('/tasks/r1/preview')
   })
 
   it('finds a view by the names a returning user remembers (Design Mode, Browser, Code)', () => {
@@ -203,9 +205,10 @@ describe('views', () => {
     const { byId, on, commands } = build(run('done'), { terminalAvailable: true })
     byId.get('view:changes')?.perform()
     expect(on.navigate).toHaveBeenCalledWith('/tasks/r1/changes')
+    byId.get('view:graph')?.perform()
+    expect(on.navigate).toHaveBeenLastCalledWith('/tasks/r1/graph')
     byId.get('view:terminal')?.perform()
     expect(on.navigate).toHaveBeenLastCalledWith('/tasks/r1/terminal')
-    expect(byId.has('view:graph')).toBe(false)
     expect(commands.some((command) => command.group === 'layout')).toBe(false)
   })
 
