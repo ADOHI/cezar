@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { childTasksByNode, layoutChildTasks, type ChildRun } from './graph-child-tasks'
+import { childTasksByNode, layoutChildTasks, layoutTaskForest, type ChildRun } from './graph-child-tasks'
 
 const graph = {
   nodes: [
@@ -75,5 +75,56 @@ describe('layoutChildTasks', () => {
     expect(at.a1!.x).toBe(at.a!.x)
     // Two siblings straddle the anchor's centre line.
     expect((at.a!.x + at.b!.x) / 2).toBe(0)
+  })
+})
+
+describe('layoutTaskForest', () => {
+  const root = { id: 'root' }
+  const first = { id: 'first', dispatch: { parentRunId: 'root' } }
+  const second = { id: 'second', dispatch: { parentRunId: 'root' } }
+  const independent = { id: 'independent' }
+
+  it('wraps singletons from left to right in caller order', () => {
+    const placed = layoutTaskForest([root, independent, { id: 'third' }], 2)
+    expect(placed.map(({ run, parentId, position: { x, y } }) => [run.id, parentId, x, y])).toEqual([
+      ['root', undefined, 0, 0],
+      ['independent', undefined, 240, 0],
+      ['third', undefined, 0, 180],
+    ])
+  })
+
+  it('centres the parent over its children and wraps below the deepest generation', () => {
+    const grandchild = { id: 'grandchild', dispatch: { parentRunId: 'first' } }
+    const placed = layoutTaskForest([root, first, second, grandchild, independent], 2)
+    expect(placed.map(({ run, parentId, position: { x, y } }) => [run.id, parentId, x, y])).toEqual([
+      ['root', undefined, 120, 0],
+      ['first', 'root', 0, 140],
+      ['grandchild', 'first', 0, 280],
+      ['second', 'root', 240, 140],
+      ['independent', undefined, 0, 460],
+    ])
+  })
+
+  it('stacks every task in one column without losing dispatch relationships', () => {
+    const placed = layoutTaskForest([first, root, second, independent], 1)
+    expect(placed.map(({ run, parentId, position: { x, y } }) => [run.id, parentId, x, y])).toEqual([
+      ['root', undefined, 0, 0],
+      ['first', 'root', 0, 140],
+      ['second', 'root', 0, 280],
+      ['independent', undefined, 0, 420],
+    ])
+  })
+
+  it('places tasks with absent or cyclic parents as roots', () => {
+    const placed = layoutTaskForest([
+      { id: 'orphan', dispatch: { parentRunId: 'absent' } },
+      { id: 'a', dispatch: { parentRunId: 'b' } },
+      { id: 'b', dispatch: { parentRunId: 'a' } },
+    ], 2)
+    expect(placed.map(({ run, parentId }) => [run.id, parentId])).toEqual([
+      ['orphan', undefined],
+      ['a', undefined],
+      ['b', undefined],
+    ])
   })
 })

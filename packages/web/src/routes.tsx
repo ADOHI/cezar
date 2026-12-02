@@ -89,6 +89,10 @@ const WorkflowGraphRoute = lazyRoute('workflow-graph', () =>
   import('./routes/workflow-graph/workflow-graph').then((m) => ({ default: m.WorkflowGraphRoute })),
 )
 
+const TaskGraphOverviewRoute = lazyRoute('task-graph', () =>
+  import('./routes/task-graph/task-graph-overview').then((m) => ({ default: m.TaskGraphOverviewRoute })),
+)
+
 /** #1608: the Preview beside the project terminal; lazy for the same xterm weight. */
 const ProjectWorkspaceRoute = lazyRoute('workspace', () =>
   import('./routes/project-workspace/project-workspace').then((m) => ({ default: m.ProjectWorkspaceRoute })),
@@ -407,6 +411,7 @@ export interface PageTitleContext {
 const PAGE_TITLE_ROUTES = [
   { pattern: '/', pageLabel: 'Now' },
   { pattern: '/tasks', pageLabel: 'Tasks' },
+  { pattern: '/task-graph', pageLabel: 'Task graph' },
   { pattern: '/dashboard', pageLabel: 'Dashboard' },
   { pattern: '/manager/new', pageLabel: 'New manager' },
   { pattern: '/manager/now', pageLabel: 'Now' },
@@ -484,6 +489,7 @@ export const AppRoutes = memo(function AppRoutes() {
             redirects here, so a remembered `/` lands on Now on purpose. */}
         <Route index element={<NowRoute />} />
         <Route path="tasks" element={<TasksOverviewRoute />} />
+        <Route path="task-graph" element={<Suspense fallback={<ScreenLoading label="Loading task graph…" />}><TaskGraphOverviewRoute /></Suspense>} />
         <Route path="new" element={<NewTaskProjectRoute />} />
 
         <Route
