@@ -180,7 +180,7 @@ describe('the task workspace (main)', () => {
     await ready()
 
     // Changes second; Terminal last, as a tab that toggles the drawer.
-    expect(cardNames()).toEqual(['Chat', 'Changes', 'Commits', 'Files', 'Preview', 'Assets', 'Terminal'])
+    expect(cardNames()).toEqual(['Chat', 'Changes', 'Commits', 'Files', 'Graph', 'Preview', 'Assets', 'Terminal'])
     expect(activeCard()).toBe('Chat')
     // One strip, never both: the old route links are gone from the header.
     expect(screen.queryByRole('link', { name: 'Changes' })).toBeNull()
@@ -201,8 +201,7 @@ describe('the task workspace (main)', () => {
     expect(hints()).toEqual([])
 
     fireEvent.keyDown(window, { key: 'Meta', metaKey: true })
-    // The six views, then Notes — saved layouts are not numbered.
-    await waitFor(() => expect(hints()).toEqual(['1', '2', '3', '4', '5', '6', '7', '8']))
+    await waitFor(() => expect(hints()).toEqual(['1', '2', '3', '4', '5', '6', '7', '8', '9']))
     fireEvent.keyUp(window, { key: 'Meta' })
     await waitFor(() => expect(hints()).toEqual([]))
     vi.unstubAllGlobals()
@@ -704,7 +703,7 @@ describe('the grouped view strip (design 2026-11, Proposal 3)', () => {
     }))
   }
 
-  it("reads Chat | Changes · Commits · Files | Notes · Preview · Assets · Terminal — main's 1–9 order", async () => {
+  it("reads Chat | Changes · Commits · Files | Graph · Notes · Preview · Assets · Terminal — main's 1–9 order", async () => {
     stubFetch()
     renderWorkspace()
     await ready()
@@ -712,7 +711,7 @@ describe('the grouped view strip (design 2026-11, Proposal 3)', () => {
     const row = [...strip.querySelectorAll('[data-strip-item], [data-strip-separator]')].map((node) =>
       node.hasAttribute('data-strip-separator') ? '|' : text(node),
     )
-    expect(row).toEqual(['Chat', '|', 'Changes', 'Commits', 'Files', '|', 'Notes', 'Preview', 'Assets', 'Terminal'])
+    expect(row).toEqual(['Chat', '|', 'Changes', 'Commits', 'Files', '|', 'Graph', 'Notes', 'Preview', 'Assets', 'Terminal'])
     expect(strip.querySelectorAll('[role="separator"]')).toHaveLength(2)
   })
 
@@ -767,7 +766,7 @@ describe('the grouped view strip (design 2026-11, Proposal 3)', () => {
     stubFetch()
     renderWorkspace()
     await ready()
-    await waitFor(() => expect(cardNames()).toEqual(['Chat', 'Changes', 'Commits', 'Files', 'Preview', 'Assets', 'Terminal']))
+    await waitFor(() => expect(cardNames()).toEqual(['Chat', 'Changes', 'Commits', 'Files', 'Graph', 'Preview', 'Assets', 'Terminal']))
     expect(screen.queryByRole('button', { name: /more views/ })).toBeNull()
     const strip = document.querySelector('[data-slot="layout-cards"]') as HTMLElement
     expect(strip.className).toContain('overflow-x-auto')
