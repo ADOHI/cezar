@@ -18,4 +18,7 @@ describe('hasWorkflowGraph', () => {
   it('is true for a definition with its own graph', () => {
     expect(hasWorkflowGraph(run({ steps: [step('a')], graph: { nodes: [], edges: [] } }))).toBe(true)
   })
+  it('is true for a one-step run in a dispatch tree (its children are drawn)', () => {
+    expect(hasWorkflowGraph({ ...run({ steps: [step('do')] }), dispatch: { rootRunId: 'r' } })).toBe(true)
+  })
 })

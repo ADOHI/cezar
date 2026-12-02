@@ -1,0 +1,101 @@
+import { Handle, MarkerType, Position, type Edge, type Node, type NodeProps } from '@xyflow/react'
+import { useMemo } from 'react'
+
+import { useRuns } from '@/api/queries'
+import { StatusDot } from '@/components/status-dot'
+import { deriveAttention } from '@/lib/attention'
+import { CHILD_CARD_WIDTH, childTasksByNode, layoutChildTasks } from '@/lib/graph-child-tasks'
+import { Link } from '@/lib/project-router'
+import { runTitle } from '@/lib/task-groups'
+import { WIDE_WIDTH, TILE } from '@/lib/workflow-graph'
+import type { ApiRun, WorkflowGraph } from '@open-mercato/cezar-api-client'
+
+/**
+ * Dispatched child tasks drawn into the task graph (fork feature): one card per child under the
+ * node that dispatched it, grandchildren a generation lower. Live through the SSE-patched run list.
+ */
+
+type ChildTaskData = { run: ApiRun }
+
+function ChildTaskCard({ data: { run } }: NodeProps<Node<ChildTaskData>>) {
+  const attention = deriveAttention(run)
+  const model = run.actualModel ?? run.modelIdentity ?? run.model
+  const agent = [run.runner, model].filter(Boolean).join(' · ')
+  const report = run.dispatch?.report?.result.split('\n').find((l) => l.trim())
+  return (
+    <Link
+      to={`/tasks/${run.id}`}
+      data-slot="graph-child-task"
+      data-run-id={run.id}
+      className="nodrag nopan block rounded-lg border border-border bg-card p-2.5 text-card-foreground shadow-sm hover:border-muted-foreground/60"
+      style={{ width: CHILD_CARD_WIDTH }}
+    >
+      <Handle type="target" position={Position.Top} isConnectable={false} className="!opacity-0" />
+      <div className="flex min-w-0 items-center gap-1.5">
+        <StatusDot tone={attention.tone} pulse={attention.pulse} />
+        <span className="truncate text-label font-medium">{runTitle(run)}</span>
+      </div>
+      <div className="mt-1 flex min-w-0 gap-1.5 text-meta text-muted-foreground">
+        <span className="shrink-0">{attention.label}</span>
+        {agent ? <span className="truncate">· {agent}</span> : null}
+      </div>
+      {report ? <p className="mt-1 line-clamp-2 text-meta text-muted-foreground">{report}</p> : null}
+      <Handle type="source" position={Position.Bottom} isConnectable={false} className="!opacity-0" />
+    </Link>
+  )
+}
+
+/** A dot under the dispatching node: workflow nodes carry no bottom handle, and this keeps the
+ *  child edges off their ports. */
+function ChildTaskHub() {
+  return (
+    <div className="size-2 rounded-full bg-muted-foreground/60">
+      <Handle type="source" position={Position.Bottom} isConnectable={false} className="!opacity-0" />
+    </div>
+  )
+}
+
+export const childTaskNodeTypes = { childTask: ChildTaskCard, childTaskHub: ChildTaskHub }
+
+/** The extra nodes and edges for `run`'s dispatched children, laid out under `graph`. */
+export function useChildTaskFlow(run: ApiRun, graph: WorkflowGraph | null): { nodes: Node[]; edges: Edge[] } {
+  const runs = useRuns().data
+  return useMemo(() => {
+    if (!graph || !runs) return { nodes: [], edges: [] }
+    const anchors = new Map<string, { x: number; y: number; width: number }>()
+    const placed = layoutChildTasks(childTasksByNode(run, runs, graph), (id) => {
+      const at = graph.layout?.[id]
+      const type = graph.nodes.find((n) => n.id === id)?.type
+      const anchor = at ? { ...at, width: type === 'agent' || type === 'dispatch' ? WIDE_WIDTH : TILE } : undefined
+      if (anchor) anchors.set(id, anchor)
+      return anchor
+    })
+    const hubs: Node[] = [...anchors].map(([id, at]) => ({
+      id: `child-hub:${id}`,
+      type: 'childTaskHub',
+      position: { x: at.x + at.width / 2 - 4, y: at.y + TILE + 6 },
+      draggable: false,
+      connectable: false,
+      data: {},
+    }))
+    const cards: Node<ChildTaskData>[] = placed.map((p) => ({
+      id: `child:${p.run.id}`,
+      type: 'childTask',
+      position: p.position,
+      draggable: false,
+      connectable: false,
+      data: { run: p.run },
+    }))
+    const nodes = [...hubs, ...cards]
+    const stroke = 'var(--muted-foreground)'
+    const edges: Edge[] = placed.map((p) => ({
+      id: `child-edge:${p.run.id}`,
+      source: anchors.has(p.parentId) ? `child-hub:${p.parentId}` : `child:${p.parentId}`,
+      target: `child:${p.run.id}`,
+      type: 'smoothstep',
+      style: { stroke, strokeDasharray: '4 3' },
+      markerEnd: { type: MarkerType.ArrowClosed, color: stroke, width: 12, height: 12 },
+    }))
+    return { nodes, edges }
+  }, [run, runs, graph])
+}

@@ -3905,6 +3905,7 @@ export class RunManager {
       dispatch: {
         rootRunId,
         parentRunId: parentId,
+        ...(this.active.get(parentId)?.currentStepId ? { parentStepId: this.active.get(parentId)?.currentStepId } : {}),
         ...(input.kind && input.kind !== 'implement' ? { kind: input.kind } : {}),
         ...(input.review_of?.length ? { reviewOf: input.review_of } : {}),
         ...(budget.budgetUsd !== undefined ? { budgetUsd: budget.budgetUsd } : {}),
