@@ -105,14 +105,25 @@ describe('layoutTaskForest', () => {
     ])
   })
 
-  it('stacks every task in one column without losing dispatch relationships', () => {
-    const placed = layoutTaskForest([first, root, second, independent], 1)
-    expect(placed.map(({ run, parentId, position: { x, y } }) => [run.id, parentId, x, y])).toEqual([
-      ['root', undefined, 0, 0],
-      ['first', 'root', 0, 140],
-      ['second', 'root', 0, 280],
-      ['independent', undefined, 0, 420],
+  it('stacks and indents each generation in one column', () => {
+    const grandchild = { id: 'grandchild', dispatch: { parentRunId: 'first' } }
+    const greatGrandchild = { id: 'great-grandchild', dispatch: { parentRunId: 'grandchild' } }
+    const placed = layoutTaskForest([first, root, second, grandchild, greatGrandchild, independent], 1)
+    expect(placed.map(({ run, parentId, position: { y } }) => [run.id, parentId, y])).toEqual([
+      ['root', undefined, 0],
+      ['first', 'root', 140],
+      ['grandchild', 'first', 280],
+      ['great-grandchild', 'grandchild', 420],
+      ['second', 'root', 560],
+      ['independent', undefined, 700],
     ])
+    const x = Object.fromEntries(placed.map(({ run, position }) => [run.id, position.x]))
+    expect(x.root).toBe(0)
+    expect(x.first).toBeGreaterThan(x.root!)
+    expect(x.grandchild).toBeGreaterThan(x.first!)
+    expect(x['great-grandchild']).toBeGreaterThan(x.grandchild!)
+    expect(x.second).toBe(x.first)
+    expect(x.independent).toBe(x.root)
   })
 
   it('places tasks with absent or cyclic parents as roots', () => {

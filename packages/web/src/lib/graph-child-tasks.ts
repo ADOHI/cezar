@@ -48,6 +48,7 @@ export const CHILD_CARD_WIDTH = 220
 const SLOT = 240
 const ROW = 140
 const BAND_GAP = 40
+const DEPTH_INDENT = 28
 
 interface PlacedTask<T, ParentId> {
   run: T
@@ -122,7 +123,7 @@ export function layoutTaskForest<T extends TaskTreeInput>(
     return flattenTaskTree(roots).map(({ run, depth }, row) => ({
       run,
       parentId: depth === 0 ? undefined : run.dispatch?.parentRunId,
-      position: { x: 0, y: row * ROW },
+      position: { x: depth * DEPTH_INDENT, y: row * ROW },
     }))
   }
 
