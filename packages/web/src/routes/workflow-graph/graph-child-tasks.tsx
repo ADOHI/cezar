@@ -73,7 +73,7 @@ export function useChildTaskFlow(run: ApiRun, graph: WorkflowGraph | null): { no
     const hubs: Node[] = [...anchors].map(([id, at]) => ({
       id: `child-hub:${id}`,
       type: 'childTaskHub',
-      position: { x: at.x + at.width / 2 - 4, y: at.y + TILE + 6 },
+      position: { x: at.x + at.width / 2 - 4, y: at.y + TILE + 30 },
       draggable: false,
       connectable: false,
       data: {},
