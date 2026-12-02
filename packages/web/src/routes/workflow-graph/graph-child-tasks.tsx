@@ -15,9 +15,9 @@ import type { ApiRun, WorkflowGraph } from '@open-mercato/cezar-api-client'
  * node that dispatched it, grandchildren a generation lower. Live through the SSE-patched run list.
  */
 
-type ChildTaskData = { run: ApiRun }
+type ChildTaskData = { run: ApiRun; sideHandles?: boolean }
 
-function ChildTaskCard({ data: { run } }: NodeProps<Node<ChildTaskData>>) {
+function ChildTaskCard({ data: { run, sideHandles } }: NodeProps<Node<ChildTaskData>>) {
   const attention = deriveAttention(run)
   const model = run.actualModel ?? run.modelIdentity ?? run.model
   const agent = [run.runner, model].filter(Boolean).join(' · ')
@@ -27,7 +27,7 @@ function ChildTaskCard({ data: { run } }: NodeProps<Node<ChildTaskData>>) {
       to={`/tasks/${run.id}`}
       data-slot="graph-child-task"
       data-run-id={run.id}
-      className="nodrag nopan block rounded-lg border border-border bg-card p-2.5 text-card-foreground shadow-sm hover:border-muted-foreground/60"
+      className="nodrag nopan pointer-events-auto block rounded-lg border border-border bg-card p-2.5 text-foreground shadow-sm hover:border-muted-foreground/60 focus-visible:outline-2 focus-visible:outline-ring"
       style={{ width: CHILD_CARD_WIDTH }}
     >
       <Handle type="target" position={Position.Top} isConnectable={false} className="!opacity-0" />
@@ -41,6 +41,12 @@ function ChildTaskCard({ data: { run } }: NodeProps<Node<ChildTaskData>>) {
       </div>
       {report ? <p className="mt-1 line-clamp-2 text-meta text-muted-foreground">{report}</p> : null}
       <Handle type="source" position={Position.Bottom} isConnectable={false} className="!opacity-0" />
+      {sideHandles ? (
+        <>
+          <Handle id="side" type="target" position={Position.Left} isConnectable={false} className="!opacity-0" />
+          <Handle id="side" type="source" position={Position.Left} isConnectable={false} className="!opacity-0" />
+        </>
+      ) : null}
     </Link>
   )
 }
@@ -56,6 +62,13 @@ function ChildTaskHub() {
 }
 
 export const childTaskNodeTypes = { childTask: ChildTaskCard, childTaskHub: ChildTaskHub }
+
+const stroke = 'var(--muted-foreground)'
+export const childTaskEdgeStyle = {
+  type: 'smoothstep',
+  style: { stroke, strokeDasharray: '4 3' },
+  markerEnd: { type: MarkerType.ArrowClosed, color: stroke, width: 12, height: 12 },
+} satisfies Pick<Edge, 'type' | 'style' | 'markerEnd'>
 
 /** The extra nodes and edges for `run`'s dispatched children, laid out under `graph`. */
 export function useChildTaskFlow(run: ApiRun, graph: WorkflowGraph | null): { nodes: Node[]; edges: Edge[] } {
@@ -87,14 +100,11 @@ export function useChildTaskFlow(run: ApiRun, graph: WorkflowGraph | null): { no
       data: { run: p.run },
     }))
     const nodes = [...hubs, ...cards]
-    const stroke = 'var(--muted-foreground)'
     const edges: Edge[] = placed.map((p) => ({
       id: `child-edge:${p.run.id}`,
       source: anchors.has(p.parentId) ? `child-hub:${p.parentId}` : `child:${p.parentId}`,
       target: `child:${p.run.id}`,
-      type: 'smoothstep',
-      style: { stroke, strokeDasharray: '4 3' },
-      markerEnd: { type: MarkerType.ArrowClosed, color: stroke, width: 12, height: 12 },
+      ...childTaskEdgeStyle,
     }))
     return { nodes, edges }
   }, [run, runs, graph])

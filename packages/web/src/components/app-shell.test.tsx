@@ -225,6 +225,7 @@ describe('AppShell', () => {
       ['/', 'Now'],
       ['/p/shop/', 'Now'],
       ['/p/shop/tasks', 'Tasks'],
+      ['/p/shop/task-graph', 'Tasks'],
       ['/git', 'Git'],
       ['/skills', 'Skills'],
       // Tasks stays lit while a task thread is open (spec's "Task list & table").
