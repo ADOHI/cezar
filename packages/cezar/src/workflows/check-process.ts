@@ -8,7 +8,9 @@
  * Windows has no process group; `detached` there would open a console window instead.
  */
 
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { ChildProcess, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { PassThrough } from 'node:stream';
+import { resolveBash } from '../core/bash-path.ts';
 import { hasSignallablePid } from '../core/child-kill-guard.ts';
 
 const CHECK_GROUPS = process.platform !== 'win32';
@@ -16,7 +18,22 @@ const liveChecks = new Set<ChildProcessWithoutNullStreams>();
 let exitHookInstalled = false;
 
 export function spawnCheck(command: string, cwd: string, env: NodeJS.ProcessEnv): ChildProcessWithoutNullStreams {
-  const child = spawn('bash', ['-lc', command], { cwd, env, detached: CHECK_GROUPS });
+  let bash: string;
+  try {
+    bash = resolveBash();
+  } catch (error) {
+    // Deliver lookup failures after the check callers attach their spawn error handlers.
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const child = Object.assign(new ChildProcess(), {
+      stdin, stdout, stderr,
+      stdio: [stdin, stdout, stderr, null, null] satisfies ChildProcessWithoutNullStreams['stdio'],
+    });
+    process.nextTick(() => child.emit('error', error));
+    return child;
+  }
+  const child = spawn(bash, ['-lc', command], { cwd, env, detached: CHECK_GROUPS });
   liveChecks.add(child);
   const forget = () => liveChecks.delete(child);
   child.once('close', forget);
