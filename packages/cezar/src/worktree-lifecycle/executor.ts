@@ -4,6 +4,7 @@ import type { LifecycleOutputFrame, LifecycleProcessIdentity } from '@open-merca
 export type { LifecycleProcessIdentity } from '@open-mercato/cezar-contract';
 import { hostname } from 'node:os';
 import { promisify } from 'node:util';
+import { resolveBash } from '../core/bash-path.ts';
 import { collectSecretValues, redactSecrets } from '../core/secret-redaction.ts';
 import { StreamRedaction } from '../runs/stream-redaction.ts';
 
@@ -69,6 +70,12 @@ export async function executeLifecycleCommand(options: LifecycleExecutorOptions)
   if (!Number.isFinite(timeout) || timeout < 1 || timeout > 86400) throw new Error('Lifecycle timeout must be 1–86400 seconds');
   if (options.dryRun || process.env.CEZ_DRY_RUN === '1') return { state: 'succeeded', exitCode: 0, quiescent: true, truncated: false };
   if (options.signal?.aborted) return { state: 'interrupted', exitCode: null, reason: 'Stopped before launch', quiescent: true, truncated: false };
+  let bash: string;
+  try {
+    bash = options.bashPath ?? resolveBash();
+  } catch (error) {
+    return { state: 'failed', exitCode: null, reason: (error as Error).message, quiescent: true, truncated: false };
+  }
   const windows = (options.platform ?? process.platform) === 'win32';
   const completionMarker = `__cezar_${randomUUID().replaceAll('-', '')}`;
   let windowsCommandCode: number | undefined;
@@ -134,7 +141,6 @@ export async function executeLifecycleCommand(options: LifecycleExecutorOptions)
       }
     }
   };
-  const bash = options.bashPath ?? 'bash';
   // Keep the Windows supervisor alive until taskkill has captured its tree. The
   // command itself still receives EOF on stdin; the private marker is not output.
   const wrapper = windows
