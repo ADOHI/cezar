@@ -781,9 +781,13 @@ describe('cez-manager --file stays inside the manager', () => {
       const env = { CEZ_HOME: home, CEZ_MANAGER_ID: 'm1' };
       expect(await readManagerFile(join(base, 'workdir', 'files', 'task.md'), env)).toBe('objective');
       expect(await readManagerFile(join(base, 'attachments', 'note.txt'), env)).toBe('attached');
-      for (const path of [secret, process.platform === 'win32' ? join(link, 'secret.txt') : link, join(base, 'workdir', '..', '..', '..', 'secret.txt')]) {
-        await expect(readManagerFile(path, env)).rejects.toThrow(/only files in the manager|reparse point/);
+      const outsideMessage = "only files in the manager's workdir (files/) or its attachments can be read";
+      for (const path of [secret, join(base, 'workdir', '..', '..', '..', 'secret.txt')]) {
+        await expect(readManagerFile(path, env)).rejects.toHaveProperty('message', outsideMessage);
       }
+      const linkedFile = process.platform === 'win32' ? join(link, 'secret.txt') : link;
+      const linkMessage = process.platform === 'win32' ? 'Read refuses a Windows reparse point' : outsideMessage;
+      await expect(readManagerFile(linkedFile, env)).rejects.toHaveProperty('message', linkMessage);
       // Through the command: the default reader is the confined one.
       const { run, errors, calls } = harness({ CEZ_HOME: home });
       expect(await run('task', 'create', '--file', 'files/task.md', 'Summarize')).toBe(0);
