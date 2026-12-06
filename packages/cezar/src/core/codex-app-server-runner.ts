@@ -3,6 +3,7 @@ import { CodexToolPolicyError } from './codex-tool-policy.ts';
 import { compileCodexRestrictedPolicy, type CodexRestrictedPolicy } from './codex-restricted-policy.ts';
 import { prepareRestrictedCodexHome, type RestrictedCodexHome } from './codex-restricted-home.ts';
 import { CodexReadBroker, codexReadTool } from './codex-restricted-tools.ts';
+import { resolveWindowsCodexBinary } from './codex-restricted-windows.ts';
 import { codexFeaturesToDisable, parseCodexFeaturePage, verifyRestrictedCodexFeatures, verifyRestrictedCodexIdentity, verifyRestrictedCodexConfig, verifyRestrictedCodexRequirements, verifyRestrictedCodexServices, verifyRestrictedCodexThread, type CodexFeature } from './codex-restricted-preflight.ts';
 import { emitUsageWindows, normalizeCodexUsageWindows } from './usage-windows.ts';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -222,13 +223,16 @@ class CodexSession implements AgentSession {
     private readonly policy?: CodexRestrictedPolicy,
   ) {
     if (policy) {
-      if (process.platform !== 'darwin' && process.platform !== 'linux') throw new CodexToolPolicyError('restricted execution is unavailable on this platform');
+      if (process.platform !== 'darwin' && process.platform !== 'linux' && process.platform !== 'win32') throw new CodexToolPolicyError('restricted execution is unavailable on this platform');
+      if (process.platform === 'win32') bin = resolveWindowsCodexBinary(bin, [spec.cwd, ...spec.additionalDirectories ?? []]);
       this.restrictedHome = prepareRestrictedCodexHome(spec);
-      this.readBroker = new CodexReadBroker(policy, spec, this.restrictedHome.toolEnv, this.restrictedHome.githubReadsAllowed);
+      this.readBroker = new CodexReadBroker(policy, spec, this.restrictedHome.toolEnv, this.restrictedHome.githubReadsAllowed, {
+        windowsProcessCwd: this.restrictedHome.windowsProcessCwd,
+      });
     }
     watchOwnSignals();
     try {
-      this.child = spawnCodexAppServer(bin, spec.cwd, spec.env, this.restrictedHome?.env);
+      this.child = spawnCodexAppServer(bin, spec.cwd, spec.env, this.restrictedHome?.env, this.restrictedHome?.windowsProcessCwd);
       this.rpc = new CodexAppServerRpc(this.child);
     } catch (err) {
       throw codexSpawnError(err, bin);

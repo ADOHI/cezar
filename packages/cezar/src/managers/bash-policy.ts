@@ -9,6 +9,7 @@ import { dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tokenizePlainShell as tokenizeManagerBash } from '../core/plain-shell.ts';
 import type { BrokeredShellPlan } from '../core/agent-runner.ts';
+import { WINDOWS_SHELL_EXPANSION } from '../core/codex-restricted-windows.ts';
 
 export { tokenizeManagerBash };
 
@@ -338,6 +339,7 @@ export function managerShellPlan(command: string, allowed: readonly string[] = [
   const trimmed = command.trim();
   const heredoc = splitHeredoc(trimmed);
   if (typeof heredoc === 'string') return { ok: false, reason: `refused shell syntax: ${heredoc}` };
+  if (process.platform === 'win32' && WINDOWS_SHELL_EXPANSION.test(heredoc?.head ?? trimmed)) return { ok: false, reason: 'refused Windows environment expansion' };
   const pipeline = tokenizeManagerBash(heredoc?.head ?? trimmed);
   if (typeof pipeline === 'string') return { ok: false, reason: `refused shell syntax: ${pipeline}` };
   return { ok: true, pipeline, ...(heredoc ? { stdin: heredoc.body } : {}) };

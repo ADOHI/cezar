@@ -1,12 +1,13 @@
 import { createHash } from 'node:crypto';
 import { constants, openSync, closeSync, fstatSync, ftruncateSync, fchmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { parse, stringify } from 'smol-toml';
 import { assertCezarHomeWriteIsSandboxed, cezarHomeDir } from '../paths.ts';
 import type { AgentRunSpec } from './agent-runner.ts';
 import { CODEX_DISABLED_FEATURES } from './codex-restricted-policy.ts';
 import { CodexToolPolicyError } from './codex-tool-policy.ts';
+import { isWindowsLocalPath, resolveWindowsExecutable, sameWindowsPath, verifyWindowsRestrictedState, windowsCredentialLink, windowsPathWithin, writeWindowsRestrictedConfig } from './codex-restricted-windows.ts';
 
 // System and package-manager bins only (Homebrew, Linuxbrew, Nix); never a repo or worktree dir.
 const SEALED_PATH = ['/usr/bin', '/bin', '/usr/sbin', '/sbin', '/opt/homebrew/bin', '/usr/local/bin', '/home/linuxbrew/.linuxbrew/bin', '/nix/var/nix/profiles/default/bin', '/run/current-system/sw/bin'].join(':');
@@ -14,6 +15,7 @@ const SEALED_PATH = ['/usr/bin', '/bin', '/usr/sbin', '/sbin', '/opt/homebrew/bi
 const PROVIDER_KEYS = new Set(['name', 'base_url', 'wire_api', 'env_key', 'requires_openai_auth', 'http_headers', 'env_http_headers', 'query_params', 'request_max_retries', 'stream_max_retries', 'stream_idle_timeout_ms', 'supports_websockets']);
 const AUTH_ENV = ['OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_ORG_ID', 'OPENAI_PROJECT_ID'];
 const CONTROL_ENV = /^(PATH|HOME|SHELL|ENV|BASH_ENV|ZDOTDIR|USERPROFILE|APPDATA|SYSTEMROOT|CODEX_.*|NODE_.*|LD_.*|DYLD_.*|PYTHON.*|GIT_.*|GH_.*)$/i;
+const WINDOWS_CONTROL_ENV = /^(COMSPEC|PATHEXT|WINDIR|SYSTEMDRIVE|PROGRAMDATA|LOCALAPPDATA|TEMP|TMP|TMPDIR)$/i;
 
 export interface RestrictedCodexHome {
   readonly path: string;
@@ -21,6 +23,8 @@ export interface RestrictedCodexHome {
   readonly config: Record<string, unknown>;
   readonly toolEnv: NodeJS.ProcessEnv;
   readonly githubReadsAllowed: boolean;
+  /** ACL-verified, empty process directory, separate from the workspace and temporary files. */
+  readonly windowsProcessCwd?: string;
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -49,7 +53,7 @@ export function restrictedCodexModelConfig(text: string): { config: Record<strin
     }
     for (const key of [provider.env_key, ...Object.values(record(provider.env_http_headers))]) {
       if (key === undefined) continue;
-      if (typeof key !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || CONTROL_ENV.test(key)) {
+      if (typeof key !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || CONTROL_ENV.test(key) || (process.platform === 'win32' && WINDOWS_CONTROL_ENV.test(key))) {
         throw new Error('codex: model authentication cannot override isolated process controls');
       }
       authEnv.push(key);
@@ -71,22 +75,26 @@ function credentialLink(source: string, target: string): void {
 
 /** Separate state per account and working directory keeps restricted resumes away from native threads. */
 export function prepareRestrictedCodexHome(
-  spec: Pick<AgentRunSpec, 'cwd' | 'env'>,
+  spec: Pick<AgentRunSpec, 'cwd' | 'env' | 'additionalDirectories' | 'brokeredShell'>,
   hostEnv: NodeJS.ProcessEnv = process.env,
 ): RestrictedCodexHome {
-  if (existsSync('/etc/codex') && readdirSync('/etc/codex').length) throw new CodexToolPolicyError('system Codex policies cannot be isolated');
-  const inherited = { ...hostEnv, ...spec.env };
+  const windows = process.platform === 'win32';
+  if (!windows && existsSync('/etc/codex') && readdirSync('/etc/codex').length) throw new CodexToolPolicyError('system Codex policies cannot be isolated');
+  const inherited = windows
+    ? Object.fromEntries([...Object.entries(hostEnv), ...Object.entries(spec.env ?? {})].map(([name, value]) => [name.toUpperCase(), value]))
+    : { ...hostEnv, ...spec.env };
   const dry = hostEnv.CEZ_DRY_RUN === '1';
-  const originalHome = inherited.HOME || homedir();
+  const originalHome = inherited.HOME || (windows ? inherited.USERPROFILE : undefined) || homedir();
   const nativeHome = dry ? join(cezarHomeDir(hostEnv), 'codex-restricted-dry-source') : resolve(inherited.CODEX_HOME || join(originalHome, '.codex'));
-  const cwd = realpathSync(spec.cwd);
+  const cwd = windows ? realpathSync.native(spec.cwd) : realpathSync(spec.cwd);
   const key = createHash('sha256').update(`${nativeHome}\0${cwd}`).digest('hex').slice(0, 32);
   const directory = join(cezarHomeDir(hostEnv), 'codex-restricted', key);
   assertCezarHomeWriteIsSandboxed(directory, hostEnv);
   // No writable parent may be shared with the repository. This state is managed by cezar.
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   if (lstatSync(directory).isSymbolicLink()) throw new Error('codex: isolated state must not be symlinked');
-  const path = realpathSync(directory);
+  const path = windows ? realpathSync.native(directory) : realpathSync(directory);
+  if (windows && !sameWindowsPath(path, directory)) throw new CodexToolPolicyError('isolated Windows state cannot be redirected');
   for (const name of ['rules', 'hooks', 'hooks.json', 'mcp.json', 'plugins', 'agents', 'managed_config.toml', 'requirements.toml']) {
     const item = join(path, name);
     if (existsSync(item) && (!lstatSync(item).isDirectory() || readdirSync(item).length)) throw new CodexToolPolicyError('unexpected execution settings in isolated Codex state');
@@ -99,6 +107,25 @@ export function prepareRestrictedCodexHome(
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
   }
   const model = restrictedCodexModelConfig(text);
+  const systemRoot = process.env.SystemRoot;
+  let sealedPath = SEALED_PATH;
+  if (windows) {
+    if (!systemRoot || !isWindowsLocalPath(systemRoot) || !isWindowsLocalPath(cwd)) throw new CodexToolPolicyError('local Windows paths could not be verified');
+    const roots = [cwd, ...(spec.additionalDirectories ?? []).flatMap(root => {
+      try { return [resolve(root), realpathSync.native(root)]; } catch { return [resolve(root)]; }
+    })];
+    if (roots.some(root => windowsPathWithin(root, path) || windowsPathWithin(path, root))) throw new CodexToolPolicyError('isolated Windows state overlaps the step read roots');
+    const hostPath = hostEnv.PATH ?? hostEnv.Path ?? '';
+    const allowed = ['git', 'gh', 'rg', ...(spec.brokeredShell?.offlinePrograms ?? []).filter(bin => bin !== 'cez-manager')];
+    const executableDirs = allowed.flatMap(bin => {
+      const executable = resolveWindowsExecutable(bin, hostPath, roots);
+      return executable ? [dirname(executable)] : [];
+    });
+    const systemBin = join(systemRoot, 'System32');
+    if (!roots.some(root => windowsPathWithin(root, systemBin))) executableDirs.push(systemBin);
+    sealedPath = [...new Set(executableDirs)].join(';');
+  }
+  const nullDevice = windows ? 'NUL' : '/dev/null';
   const config: Record<string, unknown> = {
     ...model.config,
     cli_auth_credentials_store: 'file',
@@ -110,11 +137,11 @@ export function prepareRestrictedCodexHome(
     features: Object.fromEntries(CODEX_DISABLED_FEATURES.map(key => [key, false])),
     projects: { [cwd]: { trust_level: 'untrusted' } },
     shell_environment_policy: { inherit: 'none', set: {
-      HOME: shellHome, PATH: SEALED_PATH,
-      GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_COUNT: '4',
+      HOME: shellHome, PATH: sealedPath,
+      GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: nullDevice, GIT_CONFIG_COUNT: '4',
       GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: 'false',
       GIT_CONFIG_KEY_1: 'core.pager', GIT_CONFIG_VALUE_1: 'cat',
-      GIT_CONFIG_KEY_2: 'core.hooksPath', GIT_CONFIG_VALUE_2: '/dev/null',
+      GIT_CONFIG_KEY_2: 'core.hooksPath', GIT_CONFIG_VALUE_2: nullDevice,
       GIT_CONFIG_KEY_3: 'protocol.allow', GIT_CONFIG_VALUE_3: 'never',
       GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0',
       GH_PROMPT_DISABLED: '1', GH_PAGER: 'cat', GH_BROWSER: 'false',
@@ -122,37 +149,60 @@ export function prepareRestrictedCodexHome(
     } },
   };
   const configPath = join(path, 'config.toml');
-  const configFd = openSync(configPath, constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
-  try {
-    if (!fstatSync(configFd).isFile()) throw new Error('codex: invalid isolated config file');
-    fchmodSync(configFd, 0o600);
-    ftruncateSync(configFd, 0);
-    writeFileSync(configFd, stringify(config as Parameters<typeof stringify>[0]));
-  } finally { closeSync(configFd); }
-  credentialLink(join(nativeHome, 'auth.json'), join(path, 'auth.json'));
+  const configText = stringify(config as Parameters<typeof stringify>[0]);
+  const ghHome = join(path, 'gh');
+  let windowsProcessCwd: string | undefined;
+  if (windows) {
+    mkdirSync(ghHome, { recursive: true, mode: 0o700 });
+    const processCwd = join(path, 'process-cwd');
+    mkdirSync(processCwd, { mode: 0o700, recursive: true });
+    const state = [cezarHomeDir(hostEnv), dirname(path), path, shellHome, ghHome, processCwd];
+    if (lstatSync(configPath, { throwIfNoEntry: false })) state.push(configPath);
+    verifyWindowsRestrictedState(state);
+    if (!lstatSync(processCwd).isDirectory() || realpathSync.native(processCwd) !== processCwd || readdirSync(processCwd).length) {
+      throw new CodexToolPolicyError('the isolated Windows working directory could not be verified');
+    }
+    windowsProcessCwd = processCwd;
+    writeWindowsRestrictedConfig(configPath, configText);
+    windowsCredentialLink(join(nativeHome, 'auth.json'), join(path, 'auth.json'), true);
+  } else {
+    const configFd = openSync(configPath, constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
+    try {
+      if (!fstatSync(configFd).isFile()) throw new Error('codex: invalid isolated config file');
+      fchmodSync(configFd, 0o600);
+      ftruncateSync(configFd, 0);
+      writeFileSync(configFd, configText);
+    } finally { closeSync(configFd); }
+    credentialLink(join(nativeHome, 'auth.json'), join(path, 'auth.json'));
+  }
   // Build this environment from scratch: a host opt-in to full inheritance cannot widen it.
   const env: NodeJS.ProcessEnv = {};
   for (const name of ['PATH', 'LANG', 'LC_ALL', 'TZ', 'SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR', ...(!dry ? AUTH_ENV : []), ...model.authEnv]) {
-    if (inherited[name] !== undefined) env[name] = inherited[name];
+    if (inherited[windows ? name.toUpperCase() : name] !== undefined) env[name] = inherited[windows ? name.toUpperCase() : name];
   }
   env.HOME = shellHome;
   env.USERPROFILE = shellHome;
   env.CODEX_HOME = path;
-  env.SHELL = '/bin/sh';
+  if (windows) {
+    env.PATH = sealedPath;
+    env.SYSTEMROOT = systemRoot;
+    env.TEMP = env.TMP = env.TMPDIR = shellHome;
+  } else env.SHELL = '/bin/sh';
   // Keep shell startup and XDG config out of the real account, including on machines with global XDG vars.
   env.XDG_CONFIG_HOME = join(shellHome, '.config');
-  const ghHome = join(path, 'gh');
   mkdirSync(ghHome, { recursive: true, mode: 0o700 });
   if (lstatSync(ghHome).isSymbolicLink()) throw new Error('codex: isolated GitHub config must not be symlinked');
-  const nativeGh = dry ? join(nativeHome, 'gh') : resolve(inherited.GH_CONFIG_DIR || join(inherited.XDG_CONFIG_HOME || join(originalHome, '.config'), 'gh'));
-  credentialLink(join(nativeGh, 'hosts.yml'), join(ghHome, 'hosts.yml'));
+  const nativeGh = dry ? join(nativeHome, 'gh') : resolve(inherited.GH_CONFIG_DIR || (inherited.XDG_CONFIG_HOME ? join(inherited.XDG_CONFIG_HOME, 'gh') : windows && inherited.APPDATA ? join(inherited.APPDATA, 'GitHub CLI') : join(originalHome, '.config', 'gh')));
+  if (windows) windowsCredentialLink(join(nativeGh, 'hosts.yml'), join(ghHome, 'hosts.yml'), false);
+  else credentialLink(join(nativeGh, 'hosts.yml'), join(ghHome, 'hosts.yml'));
   const shellEnv = record(record(config.shell_environment_policy).set) as Record<string, string>;
   const toolEnv: NodeJS.ProcessEnv = { ...shellEnv, GH_CONFIG_DIR: ghHome };
+  if (windows) Object.assign(toolEnv, { SystemRoot: systemRoot, USERPROFILE: shellHome, APPDATA: shellHome, LOCALAPPDATA: shellHome, TEMP: shellHome, TMP: shellHome, XDG_CONFIG_HOME: env.XDG_CONFIG_HOME });
   for (const name of ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_HOST', 'HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY', 'LANG', 'LC_ALL']) {
     if (!dry && inherited[name] !== undefined) toolEnv[name] = inherited[name];
   }
   if (!dry && inherited.GH_HOST) for (const name of ['GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN']) {
     if (inherited[name] !== undefined) toolEnv[name] = inherited[name];
   }
-  return { path, env, config, toolEnv, githubReadsAllowed: hostEnv.CEZ_CODEX_NETWORK !== '0' };
+  return { path, env, config, toolEnv, githubReadsAllowed: hostEnv.CEZ_CODEX_NETWORK !== '0', windowsProcessCwd };
 }

@@ -1,6 +1,7 @@
 import { DEFAULT_ALLOWED_TOOLS, type AgentRunSpec, type BrokeredShell } from './agent-runner.ts';
 import { CodexToolPolicyError } from './codex-tool-policy.ts';
 import { tokenizePlainShell } from './plain-shell.ts';
+import { WINDOWS_SHELL_EXPANSION } from './codex-restricted-windows.ts';
 
 export const CODEX_DISABLED_FEATURES = ['shell_tool', 'view_image', 'hooks', 'multi_agent', 'multi_agent_v2', 'goals', 'unified_exec_tty', 'shell_snapshot', 'remote_plugin', 'remote_control', 'tool_suggest', 'image_generation', 'js_repl', 'code_mode', 'apps', 'plugins', 'browser_use', 'browser_use_external', 'browser_use_full_cdp_access', 'computer_use', 'in_app_browser', 'skill_mcp_dependency_install', 'workspace_dependencies'] as const;
 
@@ -85,20 +86,24 @@ function permittedArgv(argv: readonly string[], policy: CodexRestrictedPolicy): 
 /** No shell is started: this returns one validated argv for the host read broker. */
 export function codexBashArgv(command: unknown, policy: CodexRestrictedPolicy): string[] | undefined {
   if (typeof command !== 'string' || command.length > 16_000 || /[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(command)) return undefined;
+  if (process.platform === 'win32' && WINDOWS_SHELL_EXPANSION.test(command)) return undefined;
   const parsed = tokenizePlainShell(command);
   if (typeof parsed === 'string' || parsed.length !== 1 || !permittedArgv(parsed[0]!, policy)) return undefined;
   return parsed[0];
 }
 
-/** Called only after argv validation; separates operands from search/filter flag values. */
-export function codexGithubOperands(argv: readonly string[]): string[] {
+// The manager also allows gh's formatting, diff exclusion and check polling flags.
+const MANAGER_PR_VALUE_FLAG = /^(?:--(?:jq|template|exclude|interval)|-[ch]*[qtei])$/;
+
+/** Called only after argv validation; the Windows manager admits additional PR flags. */
+export function codexGithubOperands(argv: readonly string[], windowsManagerPr = false): string[] {
   const operands: string[] = [];
   let afterDash = false;
   for (let i = 3; i < argv.length; i++) {
     const arg = argv[i]!;
     if (!afterDash && arg === '--') { afterDash = true; continue; }
-    if (!afterDash && ONE_VALUE.has(arg)) { i++; continue; }
-    if (!afterDash && GH_FLAGS.has(arg)) continue;
+    if (!afterDash && (ONE_VALUE.has(arg) || (windowsManagerPr && MANAGER_PR_VALUE_FLAG.test(arg)))) { i++; continue; }
+    if (!afterDash && (GH_FLAGS.has(arg) || (windowsManagerPr && arg.startsWith('-')))) continue;
     operands.push(arg);
   }
   return operands;

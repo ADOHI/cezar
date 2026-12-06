@@ -6,6 +6,8 @@ import { trackChildExit } from './agent-runner.ts';
 import { buildChildEnv } from './agent-env.ts';
 import { disclaimedCommand } from './disclaim-spawn.ts';
 import { EOF_KILL_GRACE_MS, EOF_TERM_GRACE_MS, KILL_GRACE_MS } from './claude-cli-runner.ts';
+import { CodexToolPolicyError } from './codex-tool-policy.ts';
+import { isWindowsLocalPath } from './codex-restricted-windows.ts';
 
 export interface CodexAppServerMessage {
   id?: number | string;
@@ -42,11 +44,16 @@ export function spawnCodexAppServer(
   cwd: string,
   extraEnv?: Record<string, string>,
   isolatedEnv?: NodeJS.ProcessEnv,
+  windowsProcessCwd?: string,
 ): ChildProcessWithoutNullStreams {
+  const isolatedWindows = isolatedEnv !== undefined && process.platform === 'win32';
+  if (isolatedWindows && (!windowsProcessCwd || !isWindowsLocalPath(windowsProcessCwd))) {
+    throw new CodexToolPolicyError('the isolated Windows working directory could not be verified');
+  }
   try {
     const env = isolatedEnv ?? buildCodexAppServerEnv(extraEnv);
     const [file, argv] = disclaimedCommand(bin, ['app-server', ...(isolatedEnv ? ['--strict-config'] : [])], env);
-    return nodeSpawn(file, argv, { cwd, env });
+    return nodeSpawn(file, argv, { cwd: isolatedWindows ? windowsProcessCwd : cwd, env });
   } catch (error) {
     throw codexSpawnError(error, bin);
   }

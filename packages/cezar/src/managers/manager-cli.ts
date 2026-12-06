@@ -11,6 +11,7 @@ import type { ManagerCancelTaskResponse, ManagerCreateTaskResponse, ManagerFollo
 import { managerAccessOf, managerMemoryKeySchema, managerMemoryKindSchema, managerTaskEffortSchema, MANAGER_MEMORY_LIMITS, type Manager } from '@open-mercato/cezar-contract';
 import { runAutomationCommand } from '../automations/automation-cli.ts';
 import { missingCockpitMessage } from '../cockpit-address.ts';
+import { canonicalWindowsManagerReadRoot, openWindowsRead, windowsReadInput } from '../core/codex-restricted-windows.ts';
 import { parseConnectorTool } from './connectors.ts';
 import { MANAGER_COMMANDS, MANAGER_JOB_SUBCOMMANDS, MANAGER_MEMORY_SUBCOMMANDS, MANAGER_TASK_SUBCOMMANDS } from './cli-vocabulary.ts';
 import { recentTasks } from './snapshot.ts';
@@ -363,14 +364,23 @@ interface ContentValues {
  * turn's read roots (`--file ~/.ssh/id_rsa`). Without a manager id there is no turn to confine.
  */
 export async function readManagerFile(path: string, env: ManagerCliEnv): Promise<string> {
-  const real = await realpath(resolve(path));
   const id = env.CEZ_MANAGER_ID;
+  const outside = 'only files in the manager\'s workdir (files/) or its attachments can be read';
+  if (process.platform === 'win32' && id) {
+    const base = join(cezarHomeDir(env), 'managers', id);
+    const workdir = join(base, 'workdir');
+    const input = windowsReadInput(workdir, path);
+    const roots = await Promise.all([workdir, join(base, 'attachments')].map(canonicalWindowsManagerReadRoot));
+    const file = await openWindowsRead(input, roots.filter((root): root is string => root !== undefined), outside);
+    try { return await file.readFile('utf8'); } finally { await file.close(); }
+  }
+  const real = await realpath(resolve(path));
   if (id) {
     const base = join(cezarHomeDir(env), 'managers', id);
     const roots = (await Promise.all(['workdir', 'attachments'].map((dir) => realpath(join(base, dir)).catch(() => undefined))))
       .filter((root): root is string => root !== undefined);
     const inside = (root: string) => { const rel = relative(root, real); return rel === '' || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${'/'}`) && !rel.startsWith('..\\')); };
-    if (!roots.some(inside)) throw new Error('only files in the manager\'s workdir (files/) or its attachments can be read');
+    if (!roots.some(inside)) throw new Error(outside);
   }
   return readFile(real, 'utf8');
 }

@@ -617,6 +617,144 @@ describe('compact listings (spec 2026-11-21-manager-short-sessions-and-memory §
 });
 
 describe('cez-manager --file stays inside the manager', () => {
+  it.runIf(process.platform === 'win32')('refuses a Windows --file with more than one link', async () => {
+    const { linkSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const home = mkdtempSync(join(tmpdir(), 'cez-manager-hardlink-'));
+    try {
+      const files = join(home, 'managers', 'm1', 'workdir', 'files');
+      mkdirSync(files, { recursive: true });
+      const outside = join(home, 'fixture.txt');
+      writeFileSync(outside, 'test fixture');
+      linkSync(outside, join(files, 'linked.txt'));
+      const { run, calls, errors } = harness({ CEZ_HOME: home });
+      expect(await run('task', 'create', '--file', 'files/linked.txt', 'Summarize')).toBe(1);
+      expect(errors.at(-1)).toContain('exactly one link');
+      expect(calls).toHaveLength(0);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  it.runIf(process.platform === 'win32')('reads from the manager workdir independently of the process cwd', async () => {
+    const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const home = mkdtempSync(join(tmpdir(), 'cez-manager-file-'));
+    try {
+      const files = join(home, 'managers', 'm1', 'workdir', 'files');
+      mkdirSync(files, { recursive: true });
+      writeFileSync(join(files, 'Task Note.md'), 'objective');
+      const { run, calls } = harness({ CEZ_HOME: home });
+      expect(await run('task', 'create', '--file', 'files/task note.md', 'Summarize')).toBe(0);
+      expect(calls.at(-1)?.body).toMatchObject({ task: 'Summarize\n\nobjective' });
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  it.runIf(process.platform === 'win32')('refuses nonlocal names and reparse points in the Windows file boundary', async () => {
+    const { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const home = mkdtempSync(join(tmpdir(), 'cez-manager-file-'));
+    try {
+      const workdir = join(home, 'managers', 'm1', 'workdir');
+      const files = join(workdir, 'files');
+      const outside = join(home, 'outside');
+      for (const dir of [files, outside]) {
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, 'fixture.txt'), 'test fixture');
+      }
+      const local = join(files, 'fixture.txt');
+      writeFileSync(local + ':alternate', 'alternate stream fixture');
+      symlinkSync(outside, join(workdir, 'outside-link'), 'junction');
+      symlinkSync(files, join(workdir, 'inside-link'), 'junction');
+      const env = { CEZ_HOME: home, CEZ_MANAGER_ID: 'm1' };
+      expect(await readManagerFile(local, env)).toBe('test fixture');
+      await expect(readManagerFile(join(outside, 'fixture.txt'), env)).rejects.toThrow(/only files in the manager/);
+      for (const name of ['inside-link', 'outside-link']) {
+        await expect(readManagerFile(join(workdir, name, 'fixture.txt'), env)).rejects.toThrow(/reparse point/);
+      }
+      const fileLink = join(workdir, 'file-link.txt');
+      let symlinkCreated = false;
+      try {
+        symlinkSync(join(outside, 'fixture.txt'), fileLink, 'file');
+        symlinkCreated = true;
+      } catch (error) {
+        if (!['EPERM', 'EACCES', 'ENOTSUP'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+      }
+      if (symlinkCreated) await expect(readManagerFile(fileLink, env)).rejects.toThrow(/reparse point/);
+      for (const path of [
+        String.raw`\\localhost\cezar-test-share\fixture.txt`,
+        '\\\\?\\' + local, local + ':alternate', local.slice(0, 2) + 'fixture.txt',
+      ]) {
+        await expect(readManagerFile(path, env)).rejects.toThrow(/local Windows path/);
+      }
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  it.runIf(process.platform === 'win32')('distinguishes case-sensitive workdirs', async ({ skip }) => {
+    const { execFileSync } = await import('node:child_process');
+    const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const home = mkdtempSync(join(tmpdir(), 'cez-manager-case-'));
+    try {
+      const base = join(home, 'managers', 'm1');
+      const system = join(process.env.SystemRoot!, 'System32');
+      mkdirSync(base, { recursive: true });
+      try {
+        execFileSync(join(system, 'fsutil.exe'), ['file', 'setCaseSensitiveInfo', base, 'enable'], { timeout: 5000 });
+      } catch {
+        skip('the fixture volume does not permit a case-sensitive directory');
+      }
+      const workdir = join(base, 'workdir');
+      const outside = join(base, 'WORKDIR');
+      for (const dir of [workdir, outside]) mkdirSync(dir);
+      const filename = 'Long Fixture Document.txt';
+      writeFileSync(join(workdir, filename), 'in scope');
+      writeFileSync(join(outside, filename), 'out of scope');
+      const env = { CEZ_HOME: home, CEZ_MANAGER_ID: 'm1' };
+      expect(await readManagerFile(join(workdir, filename), env)).toBe('in scope');
+      await expect(readManagerFile(join(outside, filename), env)).rejects.toThrow(/only files in the manager/);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  it.runIf(process.platform === 'win32')('checks scope using the canonical name of a real NTFS 8.3 alias', async ({ skip }) => {
+    const { execFileSync } = await import('node:child_process');
+    const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const home = mkdtempSync(join(tmpdir(), 'cez-manager-short-'));
+    try {
+      const workdir = join(home, 'managers', 'm1', 'workdir');
+      const outside = join(home, 'outside');
+      const system = join(process.env.SystemRoot!, 'System32');
+      for (const dir of [workdir, outside]) {
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, 'Long Fixture Document.txt'), 'fixture');
+      }
+      const shortName = (dir: string) => {
+        const listing = execFileSync(join(system, 'cmd.exe'), ['/d', '/c', 'dir', '/x', dir], { encoding: 'utf8', timeout: 5000 });
+        return /\b(\S+~\d+\.TXT)\s+Long Fixture Document\.txt\r?$/im.exec(listing)?.[1];
+      };
+      const insideAlias = shortName(workdir);
+      const outsideAlias = shortName(outside);
+      if (!insideAlias || !outsideAlias) return skip('the fixture volume does not generate 8.3 aliases');
+      const env = { CEZ_HOME: home, CEZ_MANAGER_ID: 'm1' };
+      expect(await readManagerFile(join(workdir, insideAlias), env)).toBe('fixture');
+      await expect(readManagerFile(join(outside, outsideAlias), env)).rejects.toThrow(/only files in the manager/);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 15_000);
+
   it('reads files/ and attachments, and refuses anything else, symlinks included', async () => {
     const { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync } = await import('node:fs');
     const { tmpdir } = await import('node:os');
@@ -631,7 +769,9 @@ describe('cez-manager --file stays inside the manager', () => {
       writeFileSync(join(base, 'attachments', 'note.txt'), 'attached');
       const secret = join(home, 'secret.txt');
       writeFileSync(secret, 'do not read');
-      symlinkSync(secret, join(base, 'workdir', 'files', 'link.md'));
+      const link = join(base, 'workdir', 'files', 'link');
+      if (process.platform === 'win32') symlinkSync(home, link, 'junction');
+      else symlinkSync(secret, link);
       const otherWorkdir = join(home, 'managers', 'm2', 'workdir');
       const siblingWorkdir = join(base, 'workdir-x');
       for (const dir of [otherWorkdir, siblingWorkdir]) {
@@ -641,8 +781,8 @@ describe('cez-manager --file stays inside the manager', () => {
       const env = { CEZ_HOME: home, CEZ_MANAGER_ID: 'm1' };
       expect(await readManagerFile(join(base, 'workdir', 'files', 'task.md'), env)).toBe('objective');
       expect(await readManagerFile(join(base, 'attachments', 'note.txt'), env)).toBe('attached');
-      for (const path of [secret, join(base, 'workdir', 'files', 'link.md'), join(base, 'workdir', '..', '..', '..', 'secret.txt')]) {
-        await expect(readManagerFile(path, env)).rejects.toThrow("only files in the manager's workdir (files/) or its attachments can be read");
+      for (const path of [secret, process.platform === 'win32' ? join(link, 'secret.txt') : link, join(base, 'workdir', '..', '..', '..', 'secret.txt')]) {
+        await expect(readManagerFile(path, env)).rejects.toThrow(/only files in the manager|reparse point/);
       }
       // Through the command: the default reader is the confined one.
       const { run, errors, calls } = harness({ CEZ_HOME: home });
@@ -658,5 +798,5 @@ describe('cez-manager --file stays inside the manager', () => {
       cwd.mockRestore();
       rmSync(home, { recursive: true, force: true });
     }
-  });
+  }, 20_000);
 });

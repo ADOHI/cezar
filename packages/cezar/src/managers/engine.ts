@@ -2488,10 +2488,13 @@ export class ManagerEngine {
     if (turn.stopped) return { text: '', commands: [], costUsd: 0 };
     const apiUrl = process.env.CEZ_API_URL;
     let shimDir: string | undefined;
-    try {
-      shimDir = ensureManagerShim();
-    } catch (error) {
-      console.warn(`[cezar] manager shim: ${error instanceof Error ? error.message : String(error)}`);
+    // The Windows Codex broker launches the cockpit entrypoint with Node directly.
+    if (runner !== 'codex' || process.platform !== 'win32') {
+      try {
+        shimDir = ensureManagerShim();
+      } catch (error) {
+        console.warn(`[cezar] manager shim: ${error instanceof Error ? error.message : String(error)}`);
+      }
     }
     const locked = agentModelsLocked();
     let writable: string | undefined;
