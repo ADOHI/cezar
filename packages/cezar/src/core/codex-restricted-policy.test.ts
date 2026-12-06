@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { managerShellPlan } from '../managers/bash-policy.ts';
 import { compileCodexRestrictedPolicy, codexBashArgv, CODEX_READ_PREFIXES } from './codex-restricted-policy.ts';
 const policy = compileCodexRestrictedPolicy({ allowedTools: ['Read', 'Grep', 'Glob', 'Bash'], bashAllowlist: [...CODEX_READ_PREFIXES] })!;
 
@@ -12,6 +13,19 @@ describe('restricted Codex command approvals', () => {
   });
   it('rejects a custom shell, raw command, and unknown shape', () => {
     for (const command of ['/tmp/evil -c "git status"', {}, null, '/bin/sh -c "git status" extra']) expect(codexBashArgv(command, policy)).toBeUndefined();
+  });
+  it.skipIf(process.platform !== 'win32')('recognizes adjacent Git placeholders without accepting environment references or granting Git log', () => {
+    expect(codexBashArgv("git ls-files -- '%h%d %s %an%ae %C(auto)%h'", policy))
+      .toEqual(['git', 'ls-files', '--', '%h%d %s %an%ae %C(auto)%h']);
+    for (const command of [
+      "git ls-files -- '%h%COMSPEC%'",
+      "git ls-files -- '%HOME%h'",
+      "git ls-files -- '%h%d %s' > output",
+      "git log --pretty=format:'%h%d %s'",
+      "gh pr view '%h%d'",
+    ]) expect(codexBashArgv(command, policy), command).toBeUndefined();
+    expect(managerShellPlan("cez-manager status '%COMSPEC%'")).toMatchObject({ ok: false });
+    expect(managerShellPlan("git log --pretty=format:'%h%d %s'")).toMatchObject({ ok: false });
   });
   it('does not turn Read into a Bash, Grep or Glob grant', () => {
     const read = compileCodexRestrictedPolicy({ allowedTools: ['Read'] })!;

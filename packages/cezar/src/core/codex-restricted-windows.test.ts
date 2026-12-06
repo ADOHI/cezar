@@ -1,15 +1,18 @@
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, join, win32 } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { managerShellPlan } from '../managers/bash-policy.ts';
 import { spawnCodexAppServer } from './codex-app-server-transport.ts';
 import { prepareRestrictedCodexHome } from './codex-restricted-home.ts';
 import { CODEX_READ_PREFIXES, compileCodexRestrictedPolicy } from './codex-restricted-policy.ts';
 import { CodexReadBroker, resolveProgram, runPipeline } from './codex-restricted-tools.ts';
-import { resolveWindowsExecutable, windowsCredentialLink } from './codex-restricted-windows.ts';
+import { resolveWindowsExecutable } from './codex-restricted-windows.ts';
+
+vi.mock('node:fs', { spy: true });
+vi.mock('node:child_process', { spy: true });
 
 describe.skipIf(process.platform !== 'win32')('Windows restricted Codex boundary', () => {
   let root: string;
@@ -27,11 +30,12 @@ describe.skipIf(process.platform !== 'win32')('Windows restricted Codex boundary
   });
   afterEach(() => {
     for (const broker of brokers.splice(0)) broker.close();
+    vi.restoreAllMocks();
     rmSync(root, { recursive: true, force: true });
   });
 
   function home(additionalDirectories?: string[]) {
-    return prepareRestrictedCodexHome({ cwd, additionalDirectories }, { ...process.env, GH_CONFIG_DIR: join(root, 'gh'),
+    return prepareRestrictedCodexHome({ cwd, additionalDirectories }, { HOME: root, GH_CONFIG_DIR: join(root, 'gh'),
       CEZ_HOME: join(root, 'state'), CODEX_HOME: join(root, 'account'), PATH: [cwd, bin, process.env.PATH].join(delimiter) });
   }
 
@@ -99,6 +103,18 @@ describe.skipIf(process.platform !== 'win32')('Windows restricted Codex boundary
       resolve: () => join(bin, 'grep.cmd'), spawn });
     expect(ran).toMatchObject({ ok: false, text: expect.stringContaining('native .exe') });
     expect(spawn).not.toHaveBeenCalled();
+  });
+
+  it('passes adjacent Git pretty placeholders to native Git as a single literal argument', async () => {
+    const isolated = home();
+    const git = resolveProgram('git', isolated.toolEnv)!;
+    const filename = '%h%d %s';
+    writeFileSync(join(cwd, filename), 'test fixture');
+    execFileSync(git, ['init', '-q'], { cwd, env: isolated.toolEnv, timeout: 5_000 });
+    const call = broker('read', isolated.toolEnv, true, {}, isolated.windowsProcessCwd);
+    expect(await call({ tool: 'Bash', command: "git ls-files --others -- '%h%d %s'" })).toMatchObject({
+      success: true, contentItems: [{ text: `${filename}\n` }],
+    });
   });
 
   function localGithubProbe() {
@@ -257,23 +273,181 @@ describe.skipIf(process.platform !== 'win32')('Windows restricted Codex boundary
     expect(readFileSync(sibling, 'utf8')).toBe(before);
   });
 
-  it('keeps static credentials linked and refuses divergent, replaced or refreshable hardlinks', () => {
-    const source = join(root, 'auth.json');
-    const target = join(root, 'linked-auth.json');
-    writeFileSync(source, '{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic"}');
-    windowsCredentialLink(source, target, true);
-    expect(statSync(target, { bigint: true }).ino).toBe(statSync(source, { bigint: true }).ino);
-    expect(() => windowsCredentialLink(source, target, true)).not.toThrow();
+  function authFixture() {
+    const account = join(root, 'account');
+    mkdirSync(account);
+    const source = join(account, 'auth.json');
+    writeFileSync(source, staticAuth('synthetic'));
+    return source;
+  }
 
-    const newSource = join(root, 'fresh.json');
-    writeFileSync(newSource, '{"auth_mode":"chatgpt","tokens":{}}');
-    rmSync(target);
+  const staticAuth = (key: string) => JSON.stringify({ auth_mode: 'apikey', OPENAI_API_KEY: key });
+  const refreshableAuth = '{"auth_mode":"chatgpt","tokens":{}}';
+  const inode = (path: string) => statSync(path, { bigint: true }).ino;
+
+  function forceHardlinks() {
+    vi.mocked(symlinkSync).mockImplementation(() => {
+      throw Object.assign(new Error('fixture: file symlinks unavailable'), { code: 'EPERM' });
+    });
+  }
+
+  function replaceFile(path: string, content: string) {
+    const replacement = `${path}.new`;
+    writeFileSync(replacement, content);
+    renameSync(replacement, path);
+  }
+
+  it('repairs a managed static auth hardlink after atomic source replacement', () => {
+    forceHardlinks();
+    const source = authFixture();
+    const isolated = home();
+    const target = join(isolated.path, 'auth.json');
+    const original = inode(source);
+    expect(inode(target)).toBe(original);
+    expect(home().path).toBe(isolated.path);
+
+    for (const key of ['second-synthetic', 'third-synthetic']) {
+      replaceFile(source, staticAuth(key));
+      expect(inode(target)).not.toBe(inode(source));
+      expect(home().path).toBe(isolated.path);
+      expect(inode(target)).toBe(inode(source));
+      expect(readFileSync(target, 'utf8')).toBe(staticAuth(key));
+    }
+  }, 20_000);
+
+  it('keeps a valid legacy hardlink but refuses to replace it when it becomes stale', () => {
+    forceHardlinks();
+    const source = authFixture();
+    const accountAuth = readFileSync(source, 'utf8');
+    unlinkSync(source);
+    const isolated = home();
+    const target = join(isolated.path, 'auth.json');
+    writeFileSync(source, accountAuth);
     linkSync(source, target);
-    renameSync(newSource, source);
-    expect(() => windowsCredentialLink(source, target, true)).toThrow(/credential link/);
-    rmSync(target);
+    expect(home().path).toBe(isolated.path);
+
+    replaceFile(source, staticAuth('second-synthetic'));
+    expect(() => home()).toThrow(`remove "${isolated.path}"`);
+    expect(readFileSync(target, 'utf8')).toBe(accountAuth);
+    expect(readFileSync(source, 'utf8')).toBe(staticAuth('second-synthetic'));
+  });
+
+  it('preserves a foreign hardlink even when it has the same contents as the source', () => {
+    forceHardlinks();
+    const source = authFixture();
+    const isolated = home();
+    const target = join(isolated.path, 'auth.json');
+    const foreign = join(root, 'foreign.json');
+    writeFileSync(foreign, readFileSync(source));
+    unlinkSync(target);
+    linkSync(foreign, target);
+
+    expect(() => home()).toThrow(`remove "${isolated.path}"`);
+    expect(inode(target)).toBe(inode(foreign));
+    expect(inode(target)).not.toBe(inode(source));
+    expect(readFileSync(foreign, 'utf8')).toBe(staticAuth('synthetic'));
+  });
+
+  it('preserves a foreign link that appears during recovery', async () => {
+    forceHardlinks();
+    const source = authFixture();
+    const isolated = home();
+    const target = join(isolated.path, 'auth.json');
+    const foreign = join(root, 'foreign.json');
+    writeFileSync(foreign, 'foreign fixture');
+    replaceFile(source, staticAuth('second-synthetic'));
+
+    const real = (await vi.importActual<typeof import('node:child_process')>('node:child_process')).execFileSync;
+    const nativeTarget = win32.toNamespacedPath(target);
+    const invoke = vi.fn((...args: Parameters<typeof real>) => {
+      const paths = JSON.parse(args[2]?.env?.CEZ_CODEX_STATE_PATHS ?? '[]');
+      if (paths[0] === nativeTarget) {
+        unlinkSync(target);
+        linkSync(foreign, target);
+      }
+      return real(...args);
+    });
+    vi.mocked(execFileSync).mockImplementation(invoke);
+
+    expect(() => home()).toThrow(`remove "${isolated.path}"`);
+    expect(invoke.mock.calls.some(([, , options]) => JSON.parse(options?.env?.CEZ_CODEX_STATE_PATHS ?? '[]')[0] === nativeTarget)).toBe(true);
+    expect(inode(target)).toBe(inode(foreign));
+    expect(readFileSync(foreign, 'utf8')).toBe('foreign fixture');
+  });
+
+  it('preserves a credential entry when a second preparation owns the lock', () => {
+    forceHardlinks();
+    const source = authFixture();
+    const isolated = home();
+    const target = join(isolated.path, 'auth.json');
+    const lock = `${target}.cezar-link-lock`;
+    const previous = inode(target);
+    replaceFile(source, staticAuth('second-synthetic'));
+    mkdirSync(lock);
+
+    expect(() => home()).toThrow(/credential link is locked/);
+    expect(inode(target)).toBe(previous);
+    expect(existsSync(lock)).toBe(true);
+    rmdirSync(lock);
+    expect(home().path).toBe(isolated.path);
+    expect(inode(target)).toBe(inode(source));
+  });
+
+  it('repairs the managed GitHub hosts hardlink under the same restricted home', () => {
+    forceHardlinks();
+    const gh = join(root, 'gh');
+    mkdirSync(gh);
+    const source = join(gh, 'hosts.yml');
+    writeFileSync(source, 'github.com: {}\n');
+    const isolated = home();
+    const target = join(isolated.path, 'gh', 'hosts.yml');
+
+    replaceFile(source, 'github.com:\n    user: synthetic\n');
+    expect(home().path).toBe(isolated.path);
+    expect(inode(target)).toBe(inode(source));
+    unlinkSync(source);
+    expect(() => home()).toThrow(`remove "${isolated.path}"`);
+    expect(readFileSync(target, 'utf8')).toContain('user: synthetic');
+  });
+
+  it('refuses refreshable auth with no file symlink support and preserves a previous static link', () => {
+    forceHardlinks();
+    const source = authFixture();
+    const isolated = home();
+    const target = join(isolated.path, 'auth.json');
+    replaceFile(source, refreshableAuth);
+
+    expect(() => home()).toThrow(/refreshable Codex login requires file symlink support/);
+    expect(readFileSync(target, 'utf8')).toBe(staticAuth('synthetic'));
+    expect(readFileSync(source, 'utf8')).toBe(refreshableAuth);
+  });
+
+  it('refuses to create or accept a refreshable auth hardlink', () => {
+    forceHardlinks();
+    const source = authFixture();
+    unlinkSync(source);
+    const isolated = home();
+    const target = join(isolated.path, 'auth.json');
+    writeFileSync(source, refreshableAuth);
+
+    expect(() => home()).toThrow(/refreshable Codex login requires file symlink support/);
+    expect(existsSync(target)).toBe(false);
     linkSync(source, target);
-    expect(() => windowsCredentialLink(source, target, true)).toThrow(/file symlink support/);
-    expect(existsSync(target)).toBe(true);
+    expect(() => home()).toThrow(/refreshable Codex login requires file symlink support/);
+    expect(inode(target)).toBe(inode(source));
+  });
+
+  it('keeps a valid file symlink through credential replacement', ({ skip }) => {
+    const source = authFixture();
+    const olderLink = join(root, 'file-link-probe');
+    try { symlinkSync(source, olderLink, 'file'); } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EPERM') throw err;
+      skip();
+    }
+    const isolated = home();
+    const target = join(isolated.path, 'auth.json');
+    replaceFile(source, refreshableAuth);
+    expect(home().path).toBe(isolated.path);
+    expect(readFileSync(target, 'utf8')).toBe(refreshableAuth);
   });
 });

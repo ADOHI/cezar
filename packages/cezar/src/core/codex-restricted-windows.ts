@@ -1,5 +1,5 @@
 import { execFile, execFileSync } from 'node:child_process';
-import { closeSync, constants, fstatSync, ftruncateSync, linkSync, lstatSync, openSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync, type BigIntStats } from 'node:fs';
+import { closeSync, constants, fstatSync, ftruncateSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync, type BigIntStats } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { win32 } from 'node:path';
 import { promisify } from 'node:util';
@@ -213,39 +213,148 @@ export function writeWindowsRestrictedConfig(path: string, text: string): void {
   } finally { closeSync(fd); }
 }
 
-function staticCodexAuth(path: string): boolean {
+function staticCodexAuth(path: string, identity: BigIntStats): boolean {
   // Codex 0.171.0 follows symlinks when refreshing auth but can atomically replace a Windows
   // hardlink. Only the static API key shape can use that fallback without splitting auth state.
   try {
-    const auth = JSON.parse(readFileSync(path, 'utf8'));
-    return Object.keys(auth).every(key => ['auth_mode', 'OPENAI_API_KEY', 'tokens', 'last_refresh'].includes(key))
-      && (auth.auth_mode === undefined || auth.auth_mode === 'apikey')
-      && typeof auth.OPENAI_API_KEY === 'string' && !!auth.OPENAI_API_KEY && auth.tokens == null;
+    const fd = openSync(path, 'r');
+    try {
+      if (!sameWindowsFile(identity, fstatSync(fd, { bigint: true }))) return false;
+      const auth = JSON.parse(readFileSync(fd, 'utf8'));
+      return Object.keys(auth).every(key => ['auth_mode', 'OPENAI_API_KEY', 'tokens', 'last_refresh'].includes(key))
+        && (auth.auth_mode === undefined || auth.auth_mode === 'apikey')
+        && typeof auth.OPENAI_API_KEY === 'string' && !!auth.OPENAI_API_KEY && auth.tokens == null;
+    } finally { closeSync(fd); }
   } catch { return false; }
 }
 
-export function windowsCredentialLink(source: string, target: string, codexAuth: boolean): void {
-  const refuse = () => new CodexToolPolicyError('the Windows credential link could not be verified; refreshable Codex login requires file symlink support');
-  const origin = fileInfo(source);
-  const existing = fileInfo(target);
-  if (!origin && !existing) return;
-  if (!origin) throw refuse();
-  const canonical = realpathSync.native(source);
-  if (!isWindowsLocalPath(canonical) || !statSync(canonical).isFile()) throw refuse();
-  if (!existing) {
-    try { symlinkSync(canonical, target, 'file'); } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== 'EEXIST') {
-        if (!['EPERM', 'EACCES', 'ENOTSUP', 'ENOSYS'].includes(code ?? '') || (codexAuth && !staticCodexAuth(canonical))) throw refuse();
-        try { linkSync(canonical, target); } catch (linkError) {
-          if ((linkError as NodeJS.ErrnoException).code !== 'EEXIST') throw refuse();
-        }
-      }
+// Delete the verified NTFS name through its handle. A separate lstat and unlink
+// could delete a different file if the directory entry changed between calls.
+const REMOVE_CREDENTIAL_LINKS = Buffer.from(String.raw`
+$ErrorActionPreference = 'Stop'
+$paths = ConvertFrom-Json $env:CEZ_CODEX_STATE_PATHS
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+public static class CezCredentialLink {
+  [StructLayout(LayoutKind.Sequential)]
+  private struct FileInfo {
+    public uint Attributes, CreatedLow, CreatedHigh, AccessLow, AccessHigh, WriteLow, WriteHigh;
+    public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+  }
+
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  private static extern SafeFileHandle CreateFile(string path, uint access, uint share,
+    IntPtr security, uint disposition, uint flags, IntPtr template);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool GetFileInformationByHandle(SafeFileHandle file, out FileInfo info);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool SetFileInformationByHandle(SafeFileHandle file, int kind, ref uint flags, uint size);
+
+  public static void Remove(string path, ulong volume, ulong index) {
+    const uint DeleteAccess = 0x10000, ReadAttributes = 0x80, ShareReadWrite = 3;
+    const uint OpenExisting = 3, OpenReparsePoint = 0x200000;
+    using (var file = CreateFile(path, DeleteAccess | ReadAttributes, ShareReadWrite,
+      IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero)) {
+      FileInfo info;
+      if (file.IsInvalid || !GetFileInformationByHandle(file, out info)) throw new Win32Exception();
+      const uint DirectoryOrReparsePoint = 0x410;
+      if ((info.Attributes & DirectoryOrReparsePoint) != 0 || info.Volume != volume ||
+        (((ulong)info.IndexHigh << 32) | info.IndexLow) != index) throw new InvalidOperationException();
+      const int FileDispositionInfoEx = 21;
+      uint deleteWithPosixSemantics = 3;
+      if (!SetFileInformationByHandle(file, FileDispositionInfoEx, ref deleteWithPosixSemantics, 4))
+        throw new Win32Exception();
     }
   }
-  const linked = lstatSync(target, { bigint: true });
-  const current = statSync(source, { bigint: true });
-  if (linked.isSymbolicLink()) {
-    if (realpathSync.native(target) !== realpathSync.native(source)) throw refuse();
-  } else if (!sameWindowsFile(linked, current) || linked.nlink < 2n || (codexAuth && !staticCodexAuth(canonical))) throw refuse();
+}
+'@
+[CezCredentialLink]::Remove($paths[0], [uint64]$paths[2], [uint64]$paths[3])
+[CezCredentialLink]::Remove($paths[1], [uint64]$paths[2], [uint64]$paths[3])
+`, 'utf16le').toString('base64');
+
+/** The caller has verified the ACL and path of the isolated home and the target's parent. */
+export function windowsCredentialLink(source: string, target: string, isolatedHome: string, codexAuth: boolean): void {
+  const refuse = (reason = 'the Windows credential link could not be verified') =>
+    new CodexToolPolicyError(`${reason}. To rebuild the restricted state, remove "${isolatedHome}"`);
+  const witness = `${target}.cezar-hardlink`;
+  const lock = `${target}.cezar-link-lock`;
+  const staged = win32.join(lock, 'credential');
+  try {
+    if (!fileInfo(source) && !fileInfo(target) && !fileInfo(witness)) return;
+    try { mkdirSync(lock); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      throw refuse('the isolated Windows credential link is locked. Retry after other restricted starts finish');
+    }
+    let stagedCreated = false;
+    try {
+      const canonical = realpathSync.native(source);
+      const origin = fileInfo(canonical);
+      if (!isWindowsLocalPath(canonical) || !origin?.isFile()) throw refuse();
+      const existing = fileInfo(target);
+      const proof = fileInfo(witness);
+      if (existing?.isSymbolicLink()) {
+        if (proof || realpathSync.native(target) !== canonical) throw refuse();
+        return;
+      }
+      const needsSymlink = () => refuse('refreshable Codex login requires file symlink support');
+      const sameSource = (file: BigIntStats | undefined) => !!file && sameWindowsFile(file, origin);
+      if (existing && sameSource(existing) && existing.nlink >= 2n) {
+        if (proof && !sameSource(proof)) throw refuse();
+        if (codexAuth && !staticCodexAuth(target, origin)) throw needsSymlink();
+        if (!sameSource(statSync(source, { bigint: true })) || !sameSource(fileInfo(target))) throw refuse();
+        return; // Legacy links remain usable, but are never recorded as cezar-owned.
+      }
+      // A private second name pins the old file identity even after the source is
+      // replaced. The link count or the contents of the stale file prove no ownership.
+      if (existing && (!proof || !sameWindowsFile(existing, proof))) throw refuse();
+      if (!existing && proof && !sameSource(proof)) throw refuse();
+
+      let hardlink = !!proof && !existing;
+      if (!hardlink) {
+        try { symlinkSync(canonical, staged, 'file'); } catch (error) {
+          if (!['EPERM', 'EACCES', 'ENOTSUP', 'ENOSYS'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+          hardlink = true;
+        }
+      }
+      if (hardlink) {
+        if (codexAuth && !staticCodexAuth(canonical, origin)) throw needsSymlink();
+        linkSync(canonical, staged);
+      }
+      stagedCreated = true;
+      if (realpathSync.native(source) !== canonical || (hardlink && !sameSource(fileInfo(staged)))) throw refuse();
+      if (hardlink) {
+        if (codexAuth && !staticCodexAuth(staged, origin)) throw needsSymlink();
+        if (!sameSource(statSync(source, { bigint: true }))) throw refuse();
+      }
+
+      if (existing) {
+        const { file, args, options } = windowsInspector(REMOVE_CREDENTIAL_LINKS,
+          [win32.toNamespacedPath(target), win32.toNamespacedPath(witness),
+            existing.dev.toString(), BigInt.asUintN(64, existing.ino).toString()]);
+        execFileSync(file, args, { ...options, env: { ...options.env, TEMP: lock, TMP: lock }, stdio: 'ignore' });
+      }
+      // Both creation APIs refuse an occupied name. A collision must never replace
+      // an entry that arrived during preparation.
+      if (hardlink) {
+        if (!proof || existing) linkSync(staged, witness);
+        linkSync(staged, target);
+        if (codexAuth && !staticCodexAuth(target, origin)) throw needsSymlink();
+        if (!sameSource(fileInfo(target)) || !sameSource(fileInfo(witness)) ||
+            !sameSource(statSync(source, { bigint: true }))) throw refuse();
+      } else {
+        symlinkSync(canonical, target, 'file');
+        if (realpathSync.native(target) !== realpathSync.native(source)) throw refuse();
+      }
+    } finally {
+      if (stagedCreated) unlinkSync(staged);
+      rmdirSync(lock);
+    }
+  } catch (error) {
+    if (error instanceof CodexToolPolicyError) throw error;
+    throw refuse();
+  }
 }
