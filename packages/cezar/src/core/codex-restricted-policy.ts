@@ -47,6 +47,27 @@ const GIT_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
   'rev-parse': new Set(['--show-toplevel', '--git-dir', '--absolute-git-dir', '--is-inside-work-tree', '--abbrev-ref', '--verify', '--symbolic-full-name', '--short']),
   'merge-base': new Set(['--is-ancestor', '--all', '-a', '--octopus', '--independent']),
 };
+
+// The closing percent in %h%d starts another Git placeholder. Check overlapping
+// pairs so a real environment reference after a placeholder is still refused.
+const WINDOWS_PERCENT_PAIRS = new RegExp(`(?=(${WINDOWS_SHELL_EXPANSION.source}))`, 'gi');
+const GIT_PRETTY_CODES = [
+  '[HhTtPpDdSsefBbNnm]', '[ac][nNeElLdDrtiIs]', 'g[DdNnEes]', 'G[?GSKFPT]', 'x[0-9a-fA-F]{2}',
+  String.raw`C(?:red|green|blue|reset|\([^%)]*\))`,
+  String.raw`(?:w|(?:<|>>?)\|?)\([^%)]*\)`,
+  String.raw`\((?:decorate|describe|trailers)(?::[^%)]*)?\)`,
+];
+const GIT_PRETTY_PLACEHOLDER = new RegExp(`^%(?:%|[+ -]?(?:${GIT_PRETTY_CODES.join('|')}))`);
+
+function windowsGitExpansion(arg: string): boolean {
+  for (const match of arg.matchAll(WINDOWS_PERCENT_PAIRS)) {
+    const start = match.index;
+    const end = start + match[1]!.length - 1;
+    if (GIT_PRETTY_PLACEHOLDER.exec(arg.slice(start, end))?.[0].length !== end - start ||
+        !GIT_PRETTY_PLACEHOLDER.test(arg.slice(end))) return true;
+  }
+  return false;
+}
 function flags(args: readonly string[], bare: ReadonlySet<string>, value: ReadonlySet<string> = new Set()): boolean {
   let operandsOnly = false;
   for (let i = 0; i < args.length; i++) {
@@ -86,10 +107,13 @@ function permittedArgv(argv: readonly string[], policy: CodexRestrictedPolicy): 
 /** No shell is started: this returns one validated argv for the host read broker. */
 export function codexBashArgv(command: unknown, policy: CodexRestrictedPolicy): string[] | undefined {
   if (typeof command !== 'string' || command.length > 16_000 || /[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(command)) return undefined;
-  if (process.platform === 'win32' && WINDOWS_SHELL_EXPANSION.test(command)) return undefined;
   const parsed = tokenizePlainShell(command);
   if (typeof parsed === 'string' || parsed.length !== 1 || !permittedArgv(parsed[0]!, policy)) return undefined;
-  return parsed[0];
+  const argv = parsed[0]!;
+  if (process.platform === 'win32' && (argv[0] === 'git'
+    ? argv.slice(2).some(windowsGitExpansion)
+    : WINDOWS_SHELL_EXPANSION.test(command))) return undefined;
+  return argv;
 }
 
 // The manager also allows gh's formatting, diff exclusion and check polling flags.

@@ -40,7 +40,7 @@ version gate stays as is.
 | `SEALED_PATH` (`/usr/bin:…`) | absolute dirs of the host-resolved `git.exe`, `gh.exe`, `rg.exe`, pinned manager filters and `%SystemRoot%\System32`. Executables must resolve outside the checkout and every additional read root. |
 | `/dev/null` (git config) | `NUL` |
 | `SHELL=/bin/sh` | not set on Windows (no shell tool exists) |
-| `symlinkSync` credential link | use a file symlink where supported. Static API-key `auth.json` and the GitHub CLI's read-only `hosts.yml` may use a same-volume hardlink, re-verified by file identity on every start. Codex 0.171.0 can atomically replace a Windows hardlink during token refresh, so refreshable Codex file login requires a symlink. An unverifiable link refuses. |
+| `symlinkSync` credential link | use a file symlink where supported. Static API-key `auth.json` and the GitHub CLI's read-only `hosts.yml` may use a same-volume hardlink, re-verified by file identity on every start. Codex 0.171.0 can atomically replace a Windows hardlink during token refresh, so refreshable Codex file login requires a symlink. |
 | `O_NOFOLLOW` (config write, file reads) | Windows broker `Read` and manager `--file` share a checked file handle. They reject nonlocal path syntax before resolution, reject reparse points in all path components, compare canonical paths case-sensitively against the authorized roots, and match the `lstat` identity before and after open to `fstat`. The opened file and the isolated config must each have exactly one link. |
 | `0o700`/`fchmod` | verify the isolated state ACL by Windows SID, permitting the current user, SYSTEM and Administrators. Reparse points in the isolated state and unverifiable ACLs refuse. |
 | child process cwd | start app-server, git, gh, rg, manager filters and Node in an empty, ACL-verified `process-cwd` under the isolated home. The Codex thread receives and verifies the workspace cwd separately. Git receives a broker-inserted `-C`, ripgrep receives an absolute target, and gh receives the explicit repository or a `GH_REPO` from an unambiguous, validated remote. Manager `--file` resolves relative to its workdir. Refuse if the process directory cannot be verified. |
@@ -52,6 +52,14 @@ Unchanged: the macOS/Linux code paths and their tests, the grant compiler, saved
 The [Codex 0.171.0 loader](https://github.com/openai/codex/blob/rust-v0.171.0/codex-rs/config/src/loader/mod.rs)
 defines the machine policy locations. Its [file credential replacement](https://github.com/openai/codex/blob/rust-v0.171.0/codex-rs/login/src/auth/storage_file.rs)
 follows file symlinks. Its hardlink check is Unix-only, so Windows cannot rely on it to keep a refreshable hardlink connected.
+
+For each new hardlink fallback, cezar retains a second name for that file in the ACL-verified
+isolated directory. It pins the file identity across an atomic source replacement. Preparation
+serializes link creation and repair, and removes stale links through verified Windows handles.
+A legacy hardlink remains usable while it points to the current source. If cezar cannot verify
+ownership of a stale link, the error names the exact isolated directory to remove before retrying.
+A lock left by an interrupted preparation uses the same recovery once other restricted starts
+have finished.
 
 The standard Windows DLL search order includes the process's current directory. A name lookup
 checks that directory directly without recursing. The isolated directory covers startup. At

@@ -164,7 +164,7 @@ export function prepareRestrictedCodexHome(
     }
     windowsProcessCwd = processCwd;
     writeWindowsRestrictedConfig(configPath, configText);
-    windowsCredentialLink(join(nativeHome, 'auth.json'), join(path, 'auth.json'), true);
+    windowsCredentialLink(join(nativeHome, 'auth.json'), join(path, 'auth.json'), path, true);
   } else {
     const configFd = openSync(configPath, constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
     try {
@@ -193,7 +193,7 @@ export function prepareRestrictedCodexHome(
   mkdirSync(ghHome, { recursive: true, mode: 0o700 });
   if (lstatSync(ghHome).isSymbolicLink()) throw new Error('codex: isolated GitHub config must not be symlinked');
   const nativeGh = dry ? join(nativeHome, 'gh') : resolve(inherited.GH_CONFIG_DIR || (inherited.XDG_CONFIG_HOME ? join(inherited.XDG_CONFIG_HOME, 'gh') : windows && inherited.APPDATA ? join(inherited.APPDATA, 'GitHub CLI') : join(originalHome, '.config', 'gh')));
-  if (windows) windowsCredentialLink(join(nativeGh, 'hosts.yml'), join(ghHome, 'hosts.yml'), false);
+  if (windows) windowsCredentialLink(join(nativeGh, 'hosts.yml'), join(ghHome, 'hosts.yml'), path, false);
   else credentialLink(join(nativeGh, 'hosts.yml'), join(ghHome, 'hosts.yml'));
   const shellEnv = record(record(config.shell_environment_policy).set) as Record<string, string>;
   const toolEnv: NodeJS.ProcessEnv = { ...shellEnv, GH_CONFIG_DIR: ghHome };
