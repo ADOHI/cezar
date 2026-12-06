@@ -59,7 +59,7 @@ describe.skipIf(process.platform !== 'win32')('Windows restricted Codex boundary
       `${command} && cmd /c whoami`, `${command}; cmd /c whoami`, `${command} || cmd /c whoami`, `${command} | cmd /c whoami`,
       `${command} > x`, `${command} >> x`, `${command} 2> x`, `${command} $(whoami)`, `${command} \`whoami\``, `(${command})`,
       'cmd /c whoami', 'powershell -c whoami', 'pwsh -c whoami', String.raw`C:\Windows\System32\cmd.exe /c whoami`,
-      String.raw`.\gh.exe pr list`, 'gh.exe pr list', '%COMSPEC% /c whoami', `${command} %COMSPEC%`, `${command} ^& whoami`,
+      String.raw`.\gh.exe pr list`, 'gh.exe pr list', '%COMSPEC% /c whoami', 'gh pr view %COMSPEC%', `${command} ^& whoami`,
       'gh pr merge 1', 'gh pr comment 1 --body fixture', 'gh issue comment 1 --body fixture', 'gh api user -X POST', 'gh api user -f test=value',
     ]) {
       const response = await call({ tool: 'Bash', command: text });
@@ -105,16 +105,21 @@ describe.skipIf(process.platform !== 'win32')('Windows restricted Codex boundary
     expect(spawn).not.toHaveBeenCalled();
   });
 
-  it('passes adjacent Git pretty placeholders to native Git as a single literal argument', async () => {
+  it('passes percent-delimited text and adjacent Git placeholders literally to native Git', async () => {
     const isolated = home();
     const git = resolveProgram('git', isolated.toolEnv)!;
-    const filename = '%h%d %s';
-    writeFileSync(join(cwd, filename), 'test fixture');
+    const filenames = ['%CEZ_GIT_ARGV_FIXTURE%', '%h%d %s'];
+    const env = { ...isolated.toolEnv, CEZ_GIT_ARGV_FIXTURE: 'expanded.txt' };
+    for (const filename of [...filenames, env.CEZ_GIT_ARGV_FIXTURE]) {
+      writeFileSync(join(cwd, filename), 'test fixture');
+    }
     execFileSync(git, ['init', '-q'], { cwd, env: isolated.toolEnv, timeout: 5_000 });
-    const call = broker('read', isolated.toolEnv, true, {}, isolated.windowsProcessCwd);
-    expect(await call({ tool: 'Bash', command: "git ls-files --others -- '%h%d %s'" })).toMatchObject({
-      success: true, contentItems: [{ text: `${filename}\n` }],
-    });
+    const call = broker('read', env, true, {}, isolated.windowsProcessCwd);
+    for (const filename of filenames) {
+      expect(await call({ tool: 'Bash', command: `git ls-files --others -- '${filename}'` })).toMatchObject({
+        success: true, contentItems: [{ text: `${filename}\n` }],
+      });
+    }
   });
 
   function localGithubProbe() {

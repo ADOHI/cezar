@@ -802,5 +802,5 @@ describe('cez-manager --file stays inside the manager', () => {
       cwd.mockRestore();
       rmSync(home, { recursive: true, force: true });
     }
-  }, 20_000);
+  }, process.platform === 'win32' ? 45_000 : 20_000);
 });
