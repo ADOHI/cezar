@@ -1,14 +1,19 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter, getEventListeners } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join, win32 } from 'node:path';
+import { delimiter, join, win32 } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { BrokeredShell } from './agent-runner.ts';
 import { compileCodexRestrictedPolicy } from './codex-restricted-policy.ts';
 import { CodexReadBroker, killLiveStages, killStage, liveStageCount, onStageExit, PIPELINE_REFUSED, resolveProgram, runPipeline, stageKillPending, stageKillPlan, taskkillPath, wholeUtf8, type PipelineOptions } from './codex-restricted-tools.ts';
 import { managerShellPlan } from '../managers/bash-policy.ts';
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return { ...actual, statSync: vi.fn(actual.statSync) };
+});
 
 const node = process.execPath;
 const dirs: string[] = [];
@@ -485,8 +490,56 @@ describe('resolveProgram', () => {
     expect(resolveProgram('plain', { PATH: dir }, 'linux')).toBeUndefined();
     expect(resolveProgram('rg', { PATH: 'tools;.' }, 'win32')).toBeUndefined();
   });
-  it.runIf(process.platform === 'win32')('resolves .exe on quoted absolute PATH entries without PATHEXT', () => {
-    expect(resolveProgram('node', { PATH: `"tools";"${dirname(node)}"`, PATHEXT: '.CMD' })).toBe(realpathSync.native(node));
+  describe('Windows executable lookup', () => {
+    const dir = String.raw`C:\Program Files\cezar`;
+    const bin = win32.join(dir, 'cez-tool');
+    const canonicalExe = String.raw`C:\cezar\bin\cez-tool.EXE`;
+    const shims = { [bin]: bin, [`${bin}.CMD`]: `${bin}.CMD`, [`${bin}.BAT`]: `${bin}.BAT` };
+
+    function mockFiles(files: Record<string, string>) {
+      const regularFile = statSync(node);
+      const canonicalFiles = new Set(Object.values(files));
+      vi.mocked(statSync).mockImplementation((path) => {
+        if (typeof path === 'string' && canonicalFiles.has(path)) return regularFile;
+        throw new Error(`Missing fixture file: ${path}`);
+      });
+      return vi.spyOn(realpathSync, 'native').mockImplementation((path) => {
+        if (typeof path === 'string' && Object.hasOwn(files, path)) return files[path]!;
+        throw new Error(`Missing fixture path: ${path}`);
+      });
+    }
+
+    afterEach(() => {
+      vi.mocked(statSync).mockReset();
+      vi.restoreAllMocks();
+    });
+
+    it.each([
+      { scenario: 'without PATHEXT', PATH: dir, PATHEXT: undefined },
+      { scenario: 'with .CMD ahead of .EXE in PATHEXT', PATH: dir, PATHEXT: '.CMD;.EXE;.BAT' },
+      { scenario: 'on a quoted absolute PATH even when PATHEXT omits .EXE', PATH: `"tools";"${dir}"`, PATHEXT: '.CMD;.BAT' },
+    ])('resolves the canonical .exe $scenario', ({ PATH, PATHEXT }) => {
+      const realpath = mockFiles({ ...shims, [`${bin}.exe`]: canonicalExe });
+
+      expect(resolveProgram('cez-tool', { PATH, PATHEXT }, 'win32')).toBe(canonicalExe);
+      expect(realpath.mock.calls).toEqual([[`${bin}.exe`]]);
+    });
+
+    it('refuses bare and explicit command shims when the .exe is absent', () => {
+      const realpath = mockFiles(shims);
+      const env = { PATH: dir, PATHEXT: '.CMD;.BAT;.EXE' };
+
+      expect(resolveProgram('cez-tool', env, 'win32')).toBeUndefined();
+      expect(resolveProgram(`${bin}.CMD`, env, 'win32')).toBeUndefined();
+      expect(resolveProgram(`${bin}.BAT`, env, 'win32')).toBeUndefined();
+      expect(realpath.mock.calls).toEqual([[`${bin}.exe`]]);
+    });
+
+    it('refuses an .exe path whose canonical target is a command shim', () => {
+      mockFiles({ [`${bin}.exe`]: `${bin}.CMD` });
+
+      expect(resolveProgram(`${bin}.exe`, { PATH: dir }, 'win32')).toBeUndefined();
+    });
   });
   it('lets the read broker run nothing it cannot find on PATH', async () => {
     const broker = new CodexReadBroker(compileCodexRestrictedPolicy({ allowedTools: ['Grep'] })!, { cwd: tempDir() }, { PATH: '' });
