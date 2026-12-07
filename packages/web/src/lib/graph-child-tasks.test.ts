@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { childTasksByNode, layoutChildTasks, layoutTaskForest, type ChildRun } from './graph-child-tasks'
+import { CHILD_CARD_WIDTH, childTasksByNode, layoutChildTasks, layoutTaskForest, type ChildRun } from './graph-child-tasks'
 
 const graph = {
   nodes: [
@@ -58,6 +58,18 @@ describe('childTasksByNode', () => {
     const runs = [child('a', '2026-12-01T10:30:00Z', { rootRunId: 'P', parentRunId: 'P' })]
     expect(childTasksByNode(parent, runs, { nodes: [] } as never).size).toBe(0)
   })
+
+  it.each([true, false])('attaches descendants to their Dispatch node when its child is in the run list: %s', (includeChild) => {
+    const fork = child('fork', '2026-12-01T10:30:00Z', { rootRunId: 'P', parentRunId: 'P' })
+    const nested = child('nested', '2026-12-01T10:40:00Z', { rootRunId: 'P', parentRunId: 'fork' })
+    const leaf = child('leaf', '2026-12-01T10:50:00Z', { rootRunId: 'P', parentRunId: 'nested' })
+    const withOutputs = { ...parent, graphState: { loops: {}, taken: [], outputs: { dispatch: { runId: 'fork' } } } }
+    const dispatchGraph = { nodes: [{ id: 'dispatch', type: 'dispatch' }] } as never
+    const byNode = childTasksByNode(withOutputs, includeChild ? [fork, nested, leaf] : [nested, leaf], dispatchGraph)
+
+    expect(ids(byNode)).toEqual({ dispatch: ['nested'] })
+    expect(byNode.get('dispatch')?.[0]?.children.map((c) => c.run.id)).toEqual(['leaf'])
+  })
 })
 
 describe('layoutChildTasks', () => {
@@ -75,6 +87,25 @@ describe('layoutChildTasks', () => {
     expect(at.a1!.x).toBe(at.a!.x)
     // Two siblings straddle the anchor's centre line.
     expect((at.a!.x + at.b!.x) / 2).toBe(0)
+  })
+
+  it('keeps card bounds disjoint across neighboring dispatch groups', () => {
+    const runs = [
+      child('b1', '2026-12-01T11:30:00Z', { rootRunId: 'P', parentRunId: 'P', parentStepId: 'build' }),
+      child('b2', '2026-12-01T11:31:00Z', { rootRunId: 'P', parentRunId: 'P', parentStepId: 'build' }),
+      child('a1', '2026-12-01T10:30:00Z', { rootRunId: 'P', parentRunId: 'P', parentStepId: 'plan' }),
+      child('a2', '2026-12-01T10:31:00Z', { rootRunId: 'P', parentRunId: 'P', parentStepId: 'plan' }),
+    ]
+    const placed = layoutChildTasks(childTasksByNode(parent, runs, graph), (id) => ({
+      x: id === 'plan' ? 0 : 276, y: 0, width: 216,
+    }))
+    const cards = placed.toSorted((a, b) => a.position.x - b.position.x)
+    expect(cards.map(({ run, parentId }) => [run.id, parentId])).toEqual([
+      ['a1', 'plan'], ['a2', 'plan'], ['b1', 'build'], ['b2', 'build'],
+    ])
+    for (const [index, card] of cards.slice(1).entries()) {
+      expect(card.position.x).toBeGreaterThanOrEqual(cards[index]!.position.x + CHILD_CARD_WIDTH)
+    }
   })
 })
 

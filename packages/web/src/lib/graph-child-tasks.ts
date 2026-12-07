@@ -20,20 +20,31 @@ export function childTasksByNode<T extends ChildRun>(
   graph: Pick<WorkflowGraph, 'nodes'>,
 ): Map<string, TaskTreeNode<T>[]> {
   const out = new Map<string, TaskTreeNode<T>[]>()
-  const nodeIds = graph.nodes.filter((n) => n.type === 'agent' || n.type === 'check').map((n) => n.id)
-  if (nodeIds.length === 0) return out
-  // Children a graph node started itself (fork agents, subtasks) are already drawn as that node.
-  const drawn = new Set(Object.values(parent.graphState?.outputs ?? {}).map((o) => o.runId))
-  const children = buildTaskTree(runs.filter((r) => r.id !== parent.id))
-    .filter((t) => t.run.dispatch?.parentRunId === parent.id && !drawn.has(t.run.id))
+  const fallbackIds = graph.nodes.filter((n) => n.type === 'agent' || n.type === 'check').map((n) => n.id)
+  const outputs = parent.graphState?.outputs
+  const drawn = new Map<string, string>()
+  for (const node of graph.nodes) {
+    const runId = outputs?.[node.id]?.runId
+    if (typeof runId === 'string' && runId && !drawn.has(runId)) drawn.set(runId, node.id)
+  }
+  // Remove the cards already drawn as workflow nodes before nesting. Their immediate children
+  // become roots here and can attach to the workflow node even when its run is absent from the list.
+  const children = buildTaskTree(runs.filter((r) => r.id !== parent.id && !drawn.has(r.id)))
   for (const child of children) {
-    const node = anchorNode(parent.steps, nodeIds, child.run)
-    out.set(node, [...(out.get(node) ?? []), child])
+    const parentId = child.run.dispatch?.parentRunId
+    if (!parentId) continue
+    const node = parentId === parent.id
+      ? anchorNode(parent.steps, fallbackIds, child.run)
+      : drawn.get(parentId)
+    if (!node) continue
+    const group = out.get(node)
+    if (group) group.push(child)
+    else out.set(node, [child])
   }
   return out
 }
 
-function anchorNode(steps: ParentRun['steps'], nodeIds: readonly string[], child: ChildRun): string {
+function anchorNode(steps: ParentRun['steps'], nodeIds: readonly string[], child: ChildRun): string | undefined {
   const stepId = child.dispatch?.parentStepId ?? stepRunningAt(steps, child.createdAt)
   if (stepId && nodeIds.includes(stepId)) return stepId
   const at = stepId ? steps.findIndex((s) => s.id === stepId) : steps.length
@@ -41,7 +52,7 @@ function anchorNode(steps: ParentRun['steps'], nodeIds: readonly string[], child
     const id = steps[i]?.id
     if (id && nodeIds.includes(id)) return id
   }
-  return nodeIds[nodeIds.length - 1] as string
+  return nodeIds[nodeIds.length - 1]
 }
 
 export const CHILD_CARD_WIDTH = 220
@@ -91,25 +102,38 @@ function placeTree<T extends TaskTreeInput, RootParent extends string | undefine
 }
 
 /**
- * A tidy tree under each anchor: siblings side by side, centred under what dispatched them, one
- * row per generation. `anchorAt` is the anchor's top-left and width.
- * ponytail: subtrees of neighbouring workflow nodes may overlap when wide; space them if that bites.
+ * Lay out siblings side by side, one row per generation. Start each group under its anchor and
+ * reserve its footprint so neighboring groups with overlapping rows have room for their cards.
  */
 export function layoutChildTasks<T extends ChildRun>(
   byNode: Map<string, TaskTreeNode<T>[]>,
   anchorAt: (nodeId: string) => { x: number; y: number; width: number } | undefined,
 ): PlacedChild<T>[] {
-  const placed: PlacedChild<T>[] = []
-  for (const [nodeId, roots] of byNode) {
+  const groups = [...byNode].flatMap(([nodeId, roots]) => {
     const at = anchorAt(nodeId)
-    if (!at) continue
+    if (!at || roots.length === 0) return []
     const trees = roots.map(measureTree)
-    const total = trees.reduce((sum, tree) => sum + tree.width, 0)
-    let x = at.x + at.width / 2 - CHILD_CARD_WIDTH / 2 - ((total - 1) * SLOT) / 2
-    for (const tree of trees) {
-      placeTree(tree, nodeId, x, at.y + ROW, placed)
+    const slots = trees.reduce((sum, tree) => sum + tree.width, 0)
+    const rows = trees.reduce((max, tree) => Math.max(max, tree.height), 0)
+    const top = at.y + ROW
+    const left = at.x + at.width / 2 - CHILD_CARD_WIDTH / 2 - ((slots - 1) * SLOT) / 2
+    return [{ nodeId, trees, anchorX: at.x, left, top, bottom: top + rows * ROW }]
+  }).sort((a, b) => a.anchorX - b.anchorX || a.top - b.top)
+
+  const placed: PlacedChild<T>[] = []
+  const occupied: { right: number; top: number; bottom: number }[] = []
+  for (const group of groups) {
+    let x = group.left
+    for (const previous of occupied) {
+      if (group.top < previous.bottom && previous.top < group.bottom) {
+        x = Math.max(x, previous.right)
+      }
+    }
+    for (const tree of group.trees) {
+      placeTree(tree, group.nodeId, x, group.top, placed)
       x += tree.width * SLOT
     }
+    occupied.push({ right: x, top: group.top, bottom: group.bottom })
   }
   return placed
 }

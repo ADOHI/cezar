@@ -1,6 +1,6 @@
 import { QueryClientProvider } from '@tanstack/react-query'
 import { ReactFlowProvider } from '@xyflow/react'
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -13,14 +13,21 @@ import { TaskGraphView } from './task-graph'
 /**
  * The Graph tab on a run that closed without failing: the node of the step that closed it reads
  * a quiet neutral "idle" (#2024) or a still "needs you" (#2025), like the run header and the step
- * rail. jsdom never measures a node, so these read the nodes' DOM attributes, not their layout.
+ * rail. Supply jsdom with node sizes so React Flow can render edges as well as nodes.
  */
 
 beforeEach(() => {
+  vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(220)
+  vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(64)
+  vi.stubGlobal('DOMMatrixReadOnly', class { m22 = 1 })
   vi.stubGlobal(
     'ResizeObserver',
     class {
-      observe() {}
+      constructor(private readonly callback: ResizeObserverCallback) {}
+      observe(target: Element) {
+        const contentRect = target.getBoundingClientRect()
+        queueMicrotask(() => this.callback([{ target, contentRect } as ResizeObserverEntry], this))
+      }
       unobserve() {}
       disconnect() {}
     },
@@ -32,6 +39,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   vi.unstubAllGlobals()
+  vi.restoreAllMocks()
 })
 
 const AT = '2026-11-09T10:00:00.000Z'
@@ -78,6 +86,8 @@ const run = (extra: Partial<ApiRun> = {}): ApiRun => ({
 function renderGraph(record: ApiRun, cached: ApiRun[] = []) {
   const client = createQueryClient()
   for (const r of cached) client.setQueryData(queryKeys.runs.detail(r.id), r)
+  client.setQueryDefaults(queryKeys.runs.list(), { staleTime: Infinity })
+  client.setQueryData(queryKeys.runs.list(), cached)
   return render(
     <QueryClientProvider client={client}>
       <MemoryRouter>
@@ -207,8 +217,32 @@ describe('truncated node text keeps its native title reveal', () => {
 })
 
 describe('the Graph view of a one-step run', () => {
-  it('draws its start → step → end graph', () => {
-    renderGraph(run({ workflowDef: { name: 'quick-task', source: 'built-in', steps: [{ id: 'do', prompt: '{{task}}' }] } }))
-    expect(screen.queryByText('No workflow graph')).toBeNull()
+  it('draws its start → step → end graph', async () => {
+    const { container } = renderGraph(run({
+      workflowDef: { name: 'quick-task', source: 'built-in', steps: [{ id: 'do', prompt: '{{task}}' }] },
+      steps: [step('do')],
+    }))
+    expect([...container.querySelectorAll('.react-flow__node')].map((node) => node.getAttribute('data-id')))
+      .toEqual(['start', 'do', 'end'])
+    await waitFor(() => expect(edgeLabels(container)).toEqual(['Edge from do to end', 'Edge from start to do']))
   })
+})
+
+function edgeLabels(container: HTMLElement) {
+  return [...container.querySelectorAll('.react-flow__edge')].map((edge) => edge.getAttribute('aria-label')).sort()
+}
+
+it('renders an agent-dispatched child and grandchild with their connecting edges', async () => {
+  const { container } = renderGraph(run(), [
+    run({ id: 'child-1', title: 'Investigate the failure', dispatch: {
+      rootRunId: 'r1', parentRunId: 'r1', parentStepId: 'implement',
+    } }),
+    run({ id: 'child-2', title: 'Check the logs', dispatch: { rootRunId: 'r1', parentRunId: 'child-1' } }),
+  ])
+  expect((await screen.findByRole('link', { name: /Investigate the failure/ })).getAttribute('href')).toBe('/tasks/child-1')
+  expect((await screen.findByRole('link', { name: /Check the logs/ })).getAttribute('href')).toBe('/tasks/child-2')
+  await waitFor(() => expect(edgeLabels(container)).toEqual(expect.arrayContaining([
+    'Edge from child-hub:implement to child:child-1',
+    'Edge from child:child-1 to child:child-2',
+  ])))
 })
