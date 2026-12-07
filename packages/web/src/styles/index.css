@@ -595,6 +595,12 @@
   padding-left: 0.9em;
   color: var(--muted-foreground);
 }
+/* The manager's custom Markdown anchors bypass Streamdown's link styles. */
+[data-slot='manager-assistant'] .thread-markdown a[data-streamdown='link'] {
+  color: var(--violet);
+  text-decoration-line: underline;
+  text-underline-offset: 0.15em;
+}
 .thread-markdown [data-streamdown='inline-code'] {
   border-radius: 5px;
   background: var(--muted);
