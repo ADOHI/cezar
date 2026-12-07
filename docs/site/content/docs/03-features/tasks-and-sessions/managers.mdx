@@ -19,6 +19,10 @@ sources:
     path: packages/web/src/routes/manager/manager-agent-dialog.tsx
     line: 12
     commit: d7bdf3ac510844e5e38873e8ad1fcdd64524fd6a
+  - label: "Links in manager replies"
+    path: packages/web/src/styles/index.css
+    line: 599
+    commit: a28c1eb6146cd2a9b57b8fea547bc60b78fcb21d
   - label: "Specification"
     path: .ai/specs/2026-10-31-managers.md
     commit: 0efe2ba515c68a6df4279f6984073c594155b3cd
@@ -106,6 +110,8 @@ If a turn fails, the chat says what happened and what to do, for example *Sign i
 If a turn hits a provider usage limit and the provider gives a reset time, the chat shows when the manager resumes instead of an error. Until then, the manager runs no watch checks or jobs. When the limit resets, it sends your message again, and any job the limit stopped runs again. A message you send before then runs right away, together with the waiting one. **Don't resume**, or `/stop`, cancels the replay. Turning off **Auto-resume after a usage limit** in Settings → Resources makes a usage limit show as a normal error again.
 
 On a desktop, Enter sends and Shift+Enter starts a new line.
+
+External links in manager replies are underlined. Select a link to review its destination before opening it.
 
 The prompt sits above the attachment and send controls in one rounded composer. Open the settings gear in the chat's top bar and select **Manager agent**. The dialog groups the agent, account, model and effort choices, with a separate section for agents allowed to start new tasks. Changes save as you choose. The composer has no **Options** button, configuration pickers or status row beneath it; **Stop** stays inside the composer while the Manager works. Manager chat and setup have no dictation control.
 
