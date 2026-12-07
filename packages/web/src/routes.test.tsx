@@ -1,13 +1,13 @@
 import { Toaster, resetToasts } from './components/ui/toaster'
 import { QueryClientProvider } from '@tanstack/react-query'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import { Link, MemoryRouter, useLocation, useNavigate } from 'react-router'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { createQueryClient } from './api/query-client'
 import { queryKeys, workspaceQueryKeys } from './api/queries'
-import type { ManagerSummary, ProjectsResponse, WorkspaceUiState } from '@open-mercato/cezar-api-client'
+import type { ApiRun, ManagerSummary, ProjectsResponse, WorkspaceUiState } from '@open-mercato/cezar-api-client'
 import { managerKeys } from './api/managers'
 import { managerFixture } from './routes/manager/manager-fixtures'
 import { AppearanceProvider } from './components/appearance-provider'
@@ -279,6 +279,39 @@ describe('scoped route map (/p/:projectId)', () => {
     expect(routeName()).toBe('tasks')
     expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Tasks')
   })
+
+  it('opens the current project graph from its Tasks page', async () => {
+    const title = 'Ship the other project'
+    const run: ApiRun = {
+      id: 'other-task',
+      title,
+      task: title,
+      workflow: 'quick-task',
+      status: 'done',
+      createdAt: '2026-12-01T10:00:00Z',
+      tokensUsed: 0,
+      archived: false,
+      steps: [],
+    }
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      switch (String(input)) {
+        case '/api/v1/p/other/runs':
+          return Response.json([run])
+        case '/api/v1/runs':
+          return Response.json([])
+        default:
+          return new Promise<never>(() => {})
+      }
+    }))
+
+    renderAt('/p/other/tasks')
+    fireEvent.click(screen.getByRole('link', { name: 'Graph' }))
+
+    await screen.findByRole('heading', { name: 'Task graph' }, { timeout: 5000 })
+    expect(currentPathname()).toBe('/p/other/task-graph')
+    const graph = await screen.findByLabelText('Project task graph')
+    expect(within(graph).getByText(title).closest('a')?.getAttribute('href')).toBe('/p/other/tasks/other-task')
+  }, 10_000)
 
   it('/tasks?q= opens the table with the search filled in', () => {
     renderAt(`/p/${BOOT}/tasks?q=webhook`)

@@ -76,6 +76,39 @@ describe('Task graph overview', () => {
     })
   })
 
+  it('places each generation on the next row and indents by depth on a phone', async () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query === '(max-width: 767px)',
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }))
+    renderGraph([
+      run('grandchild', { dispatch: { rootRunId: 'parent', parentRunId: 'child' } }),
+      run('child', { dispatch: { rootRunId: 'parent', parentRunId: 'parent' } }),
+      run('parent'),
+    ])
+
+    // jsdom does not lay out the graph. React Flow places each rendered card with a transform.
+    async function positionOf(id: string) {
+      const node = await screen.findByTestId(`rf__node-${id}`)
+      const match = /^translate\((-?\d+)px,\s*(-?\d+)px\)$/.exec(node.style.transform)
+      expect(match, `${id} node position`).not.toBeNull()
+      return { x: Number(match?.[1]), y: Number(match?.[2]) }
+    }
+
+    const [parent, child, grandchild] = await Promise.all([
+      positionOf('parent'),
+      positionOf('child'),
+      positionOf('grandchild'),
+    ])
+    const rowHeight = child.y - parent.y
+    const indent = child.x - parent.x
+    expect(rowHeight).toBeGreaterThan(0)
+    expect(grandchild.y - child.y).toBe(rowHeight)
+    expect(indent).toBeGreaterThan(0)
+    expect(grandchild.x - child.x).toBe(indent)
+  })
+
   it('hides archived tasks by default and includes them when selected', async () => {
     renderGraph([
       run('archived', { title: 'Previous release', archived: true }),
