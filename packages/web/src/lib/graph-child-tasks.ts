@@ -69,6 +69,13 @@ interface PlacedTask<T, ParentId> {
 
 export type PlacedChild<T> = PlacedTask<T, string>
 
+interface Bounds {
+  left: number
+  right: number
+  top: number
+  bottom: number
+}
+
 interface MeasuredTree<T> {
   run: T
   children: MeasuredTree<T>[]
@@ -103,11 +110,12 @@ function placeTree<T extends TaskTreeInput, RootParent extends string | undefine
 
 /**
  * Lay out siblings side by side, one row per generation. Start each group under its anchor and
- * reserve its footprint so neighboring groups with overlapping rows have room for their cards.
+ * reserve its footprint so it clears both the workflow nodes and neighboring child groups.
  */
 export function layoutChildTasks<T extends ChildRun>(
   byNode: Map<string, TaskTreeNode<T>[]>,
   anchorAt: (nodeId: string) => { x: number; y: number; width: number } | undefined,
+  workflowBounds: readonly Bounds[],
 ): PlacedChild<T>[] {
   const groups = [...byNode].flatMap(([nodeId, roots]) => {
     const at = anchorAt(nodeId)
@@ -117,9 +125,10 @@ export function layoutChildTasks<T extends ChildRun>(
     const rows = trees.reduce((max, tree) => Math.max(max, tree.height), 0)
     const top = at.y + ROW
     const left = at.x + at.width / 2 - CHILD_CARD_WIDTH / 2 - ((slots - 1) * SLOT) / 2
-    return [{ nodeId, trees, anchorX: at.x, left, top, bottom: top + rows * ROW }]
+    return [{ nodeId, trees, anchorX: at.x, left, top, bottom: top + rows * ROW, width: slots * SLOT }]
   }).sort((a, b) => a.anchorX - b.anchorX || a.top - b.top)
 
+  const obstacles = [...workflowBounds].sort((a, b) => a.left - b.left)
   const placed: PlacedChild<T>[] = []
   const occupied: { right: number; top: number; bottom: number }[] = []
   for (const group of groups) {
@@ -127,6 +136,13 @@ export function layoutChildTasks<T extends ChildRun>(
     for (const previous of occupied) {
       if (group.top < previous.bottom && previous.top < group.bottom) {
         x = Math.max(x, previous.right)
+      }
+    }
+    // Left-to-right order lets the group clear successive obstacles without revisiting them.
+    for (const obstacle of obstacles) {
+      if (group.top < obstacle.bottom && obstacle.top < group.bottom &&
+          x < obstacle.right && obstacle.left < x + group.width) {
+        x = obstacle.right + SLOT - CHILD_CARD_WIDTH
       }
     }
     for (const tree of group.trees) {

@@ -79,7 +79,7 @@ describe('layoutChildTasks', () => {
       child('b', '2026-12-01T10:31:00Z', { rootRunId: 'P', parentRunId: 'P' }),
       child('a1', '2026-12-01T10:40:00Z', { rootRunId: 'P', parentRunId: 'a' }),
     ]
-    const placed = layoutChildTasks(childTasksByNode(parent, runs, graph), () => ({ x: 0, y: 0, width: 220 }))
+    const placed = layoutChildTasks(childTasksByNode(parent, runs, graph), () => ({ x: 0, y: 0, width: 220 }), [])
     const at = Object.fromEntries(placed.map((p) => [p.run.id, { ...p.position, from: p.parentId }]))
     expect(at.a?.from).toBe('plan')
     expect(at.a1?.from).toBe('a')
@@ -89,7 +89,11 @@ describe('layoutChildTasks', () => {
     expect((at.a!.x + at.b!.x) / 2).toBe(0)
   })
 
-  it('keeps card bounds disjoint across neighboring dispatch groups', () => {
+  it.each([
+    { name: 'across neighboring dispatch groups', workflowBounds: [] },
+    { name: 'when a neighboring group is pushed toward a workflow card',
+      workflowBounds: [{ left: 650, right: 866, top: 140, bottom: 204 }] },
+  ])('keeps card bounds disjoint $name', ({ workflowBounds }) => {
     const runs = [
       child('b1', '2026-12-01T11:30:00Z', { rootRunId: 'P', parentRunId: 'P', parentStepId: 'build' }),
       child('b2', '2026-12-01T11:31:00Z', { rootRunId: 'P', parentRunId: 'P', parentStepId: 'build' }),
@@ -98,13 +102,19 @@ describe('layoutChildTasks', () => {
     ]
     const placed = layoutChildTasks(childTasksByNode(parent, runs, graph), (id) => ({
       x: id === 'plan' ? 0 : 276, y: 0, width: 216,
-    }))
+    }), workflowBounds)
     const cards = placed.sort((a, b) => a.position.x - b.position.x)
     expect(cards.map(({ run, parentId }) => [run.id, parentId])).toEqual([
       ['a1', 'plan'], ['a2', 'plan'], ['b1', 'build'], ['b2', 'build'],
     ])
     for (const [index, card] of cards.slice(1).entries()) {
       expect(card.position.x).toBeGreaterThanOrEqual(cards[index]!.position.x + CHILD_CARD_WIDTH)
+    }
+    for (const card of cards) {
+      expect(card.position.y).toBe(140)
+      for (const bounds of workflowBounds) {
+        expect(card.position.x + CHILD_CARD_WIDTH <= bounds.left || card.position.x >= bounds.right).toBe(true)
+      }
     }
   })
 })

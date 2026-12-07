@@ -7,7 +7,7 @@ import { deriveAttention } from '@/lib/attention'
 import { CHILD_CARD_WIDTH, childTasksByNode, layoutChildTasks } from '@/lib/graph-child-tasks'
 import { Link } from '@/lib/project-router'
 import { runTitle } from '@/lib/task-groups'
-import { WIDE_WIDTH, TILE } from '@/lib/workflow-graph'
+import { nodeFootprint, TILE, WIDE_TYPES, WIDE_WIDTH } from '@/lib/workflow-graph'
 import type { ApiRun, WorkflowGraph } from '@open-mercato/cezar-api-client'
 
 /**
@@ -75,14 +75,17 @@ export function useChildTaskFlow(run: ApiRun, graph: WorkflowGraph | null): { no
   const runs = useRuns().data
   return useMemo(() => {
     if (!graph || !runs) return { nodes: [], edges: [] }
+    const byNode = childTasksByNode(run, runs, graph)
+    if (byNode.size === 0) return { nodes: [], edges: [] }
     const anchors = new Map<string, { x: number; y: number; width: number }>()
-    const placed = layoutChildTasks(childTasksByNode(run, runs, graph), (id) => {
-      const at = graph.layout?.[id]
-      const type = graph.nodes.find((n) => n.id === id)?.type
-      const anchor = at ? { ...at, width: type === 'agent' || type === 'dispatch' ? WIDE_WIDTH : TILE } : undefined
-      if (anchor) anchors.set(id, anchor)
-      return anchor
+    const workflowBounds = graph.nodes.flatMap((node) => {
+      const at = graph.layout?.[node.id]
+      if (!at) return []
+      if (byNode.has(node.id)) anchors.set(node.id, { ...at, width: WIDE_TYPES.has(node.type) ? WIDE_WIDTH : TILE })
+      const { w, h, dx, dy } = nodeFootprint(graph, node)
+      return [{ left: at.x - dx, right: at.x - dx + w, top: at.y, bottom: at.y + h - dy }]
     })
+    const placed = layoutChildTasks(byNode, (id) => anchors.get(id), workflowBounds)
     const hubs: Node[] = [...anchors].map(([id, at]) => ({
       id: `child-hub:${id}`,
       type: 'childTaskHub',
