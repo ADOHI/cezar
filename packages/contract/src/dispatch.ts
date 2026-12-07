@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { runnerSchema } from './health.ts';
 import { RUN_TAGS_MAX, taskTagRefSchema } from './task-tags.ts';
+import { workflowStepDefSchema } from './workflows.ts';
 
 /**
  * The DISPATCH family of `/api/v1`: a task may dispatch other tasks (spec
@@ -91,6 +92,9 @@ export const dispatchSchema = z.object({
   intent: dispatchIntentSchema.optional(),
   /** Absent on the root; present on every dispatched child. */
   parentRunId: z.string().optional(),
+  /** The parent's step that was running when it dispatched this child — the graph hangs the child
+   *  under that node. Absent on older records; the cockpit then falls back to timing. */
+  parentStepId: workflowStepDefSchema.shape.id.optional(),
   /** What this task is for. Absent = `implement`. */
   kind: dispatchKindSchema.optional(),
   /** For a `review` task: the run ids or branches it reviews. */

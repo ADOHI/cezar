@@ -1,4 +1,3 @@
-import { hasWorkflowGraph } from '@/lib/has-workflow-graph'
 import '@xyflow/react/dist/style.css'
 
 import {
@@ -37,6 +36,7 @@ import { GitTabLoadError, GitTabLoading } from '../task-git/git-tab-loading'
 import { RunHeader } from '../task-thread/run-header'
 import { backLanes, closedLabel, edgeStyle, edgeTypes, GraphNodeView } from './graph-node'
 import { FloatingPanel } from './workflow-graph'
+import { childTaskNodeTypes, useChildTaskFlow } from './graph-child-tasks'
 
 /**
  * The task view's live graph (spec 2026-09-30-workflow-node-editor, phase 3): the run's own
@@ -88,7 +88,7 @@ function SubtaskNodeCard({ node, state, childRunId }: { node: WorkflowGraphNode;
   )
 }
 
-const nodeTypes = { live: LiveNodeCard }
+const nodeTypes = { live: LiveNodeCard, ...childTaskNodeTypes }
 
 /** The step that closed `run` without failing it, and how: its node is not drawn red (#2024, #2025). */
 function closingStepOf(run: ApiRun): { stepId: string; as: RunClosure } | undefined {
@@ -111,8 +111,7 @@ export function TaskGraphRoute() {
 
 export function TaskGraphView({ run, embedded = false }: { run: ApiRun; embedded?: boolean }) {
   const def = run.workflowDef
-  const showGraph = hasWorkflowGraph(run)
-  const graph = useMemo(() => (def && showGraph ? graphForWorkflow(def) : null), [def, showGraph])
+  const graph = useMemo(() => (def ? graphForWorkflow(def) : null), [def])
   const overlay = useMemo(() => (graph ? runOverlay(graph, run, { closing: closingStepOf(run) }) : null), [graph, run])
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const selected = graph?.nodes.find((n) => n.id === selectedId)
@@ -135,6 +134,8 @@ export function TaskGraphView({ run, embedded = false }: { run: ApiRun; embedded
         : [],
     [graph, overlay],
   )
+
+  const children = useChildTaskFlow(run, graph)
 
   const loops = useMemo(() => (graph ? loopEdges(graph) : new Set<string>()), [graph])
   const lanes = useMemo(() => (graph ? backLanes(graph, loops) : new Map<string, Lane>()), [graph, loops])
@@ -184,8 +185,8 @@ export function TaskGraphView({ run, embedded = false }: { run: ApiRun; embedded
       ) : (
         <div className="relative min-h-[420px] flex-1">
           <ReactFlow
-            nodes={nodes}
-            edges={edges}
+            nodes={[...nodes, ...children.nodes]}
+            edges={[...edges, ...children.edges]}
             nodeTypes={nodeTypes}
             edgeTypes={edgeTypes}
             nodesDraggable={false}

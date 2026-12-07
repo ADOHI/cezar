@@ -1968,14 +1968,13 @@ describe('notes tab', () => {
 })
 
 describe('preview tab', () => {
-  it("Preview is a deep-linkable tab in main's place — after Notes, opening nothing new in 5/6/7", () => {
+  it('Preview is the seventh tab and deep-links to its view, after Graph and Notes', () => {
     stubFetch()
     renderHeader(run('done'))
     const tabs = within(document.querySelector('[data-slot="run-tabs"]') as HTMLElement)
     expect(tabs.getByRole('link', { name: 'Preview' }).getAttribute('href')).toBe('/tasks/r1/preview')
     const names = tabs.getAllByRole('link').map((link) => link.textContent)
-    expect(names).toEqual(['Chat', 'Changes', 'Commits', 'Files', 'Notes', 'Preview', 'Assets'])
-    // Chat | Changes · Commits · Files | Notes · Preview · Assets: two hairlines.
+    expect(names).toEqual(['Chat', 'Changes', 'Commits', 'Files', 'Graph', 'Notes', 'Preview', 'Assets'])
     expect(tabs.getAllByRole('separator')).toHaveLength(2)
   })
 })
@@ -2338,9 +2337,6 @@ describe('meta line, tabs, pill and resume hint', () => {
 
   it('tabs: Graph appears for a run with a workflow definition (a step list opens as its graph)', () => {
     stubFetch()
-    const { unmount } = renderHeader(run('done'))
-    expect(within(document.querySelector('[data-slot="run-tabs"]') as HTMLElement).queryByRole('link', { name: 'Graph' })).toBeNull()
-    unmount()
     renderHeader(
       run('running', {
         workflowDef: {
@@ -2355,16 +2351,12 @@ describe('meta line, tabs, pill and resume hint', () => {
     expect(tabs.getByRole('link', { name: 'Graph' }).getAttribute('href')).toBe('/tasks/r1/graph')
   })
 
-  it('tabs: Graph is hidden for a one-step definition (quick-task) and shown for a multi-step one (#2246)', () => {
+  it('tabs: Graph shows on every task — one-step quick-task and no definition alike (#2246 reverted)', () => {
     stubFetch()
     const one = renderHeader(run('done', { workflowDef: { name: 'quick-task', source: 'built-in', steps: [{ id: 'do', prompt: '{{task}}' }] } }))
-    expect(within(document.querySelector('[data-slot="run-tabs"]') as HTMLElement).queryByRole('link', { name: 'Graph' })).toBeNull()
+    expect(within(document.querySelector('[data-slot="run-tabs"]') as HTMLElement).getByRole('link', { name: 'Graph' })).toBeTruthy()
     one.unmount()
-    renderHeader(
-      run('done', {
-        workflowDef: { name: 'two', source: 'file', steps: [{ id: 'a', prompt: 'a' }, { id: 'b', prompt: 'b' }] },
-      }),
-    )
+    renderHeader(run('done'))
     expect(within(document.querySelector('[data-slot="run-tabs"]') as HTMLElement).getByRole('link', { name: 'Graph' })).toBeTruthy()
   })
 
