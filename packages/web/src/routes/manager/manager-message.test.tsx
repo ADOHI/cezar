@@ -1,3 +1,7 @@
+import { readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router'
@@ -11,6 +15,7 @@ import { actionMessage, assistantMessage, userMessage } from './manager-fixtures
 import { answersShownOnCard, askAnswerLines, CommandsRow, ManagerChatActionsContext, ManagerMessageRow, PrTitlesContext, usePrTitles } from './manager-message'
 
 const origin = { id: 'global', name: 'Global Manager' }
+const sourceUrl = 'https://github.com/open-mercato/cezar/blob/main/packages/cezar/src/managers/manager-cli.ts#L621'
 
 function Probe() {
   const location = useLocation()
@@ -49,6 +54,43 @@ describe('ManagerMessageRow', () => {
   it('puts the user in a bubble, verbatim', () => {
     renderMessage(userMessage(1, '**not markdown**'))
     expect(screen.getByText('**not markdown**')).toBeTruthy()
+  })
+
+  it('underlines a trailing GitHub source link before it is hovered', () => {
+    renderMessage(assistantMessage(2, { text: `The relevant line is in [manager-cli.ts](${sourceUrl})` }))
+    const link = screen.getByRole('link', { name: 'manager-cli.ts' })
+    expect(link.getAttribute('href')).toBe(sourceUrl)
+    expect(link.parentElement?.textContent).toBe('The relevant line is in manager-cli.ts')
+
+    const css = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../../styles/index.css'), 'utf8')
+    // Mount the production rule without Tailwind's build-time directives.
+    const style = document.createElement('style')
+    style.textContent = css.match(/\[data-slot='manager-assistant'\] \.thread-markdown a\[data-streamdown='link'\] \{[^}]*\}/)?.[0] ?? ''
+    document.head.append(style)
+    try {
+      expect(getComputedStyle(link).textDecorationLine).toBe('underline')
+      expect(getComputedStyle(link.parentElement!).textDecorationLine).not.toBe('underline')
+    } finally {
+      style.remove()
+    }
+  })
+
+  it('keeps the confirmation dialog for GitHub source links', () => {
+    renderMessage(assistantMessage(2, { text: `[manager-cli.ts](${sourceUrl})` }))
+
+    fireEvent.click(screen.getByRole('link', { name: 'manager-cli.ts' }))
+
+    expect(screen.getByRole('alertdialog').textContent).toContain(sourceUrl)
+  })
+
+  it.each([
+    'C:/Users/alice/cezar/packages/cezar/src/managers/manager-cli.ts:621',
+    'packages/cezar/src/managers/manager-cli.ts:621',
+    'javascript:alert%281%29',
+  ])('renders the label for %s without navigation', (destination) => {
+    renderMessage(assistantMessage(2, { text: `See [the source](${destination})` }))
+
+    expect(screen.getByText(/^the source(?: \[blocked\])?$/).closest('a, button')).toBeNull()
   })
 
   it('renders a session card with live status and stats, leading into the task with the way home', async () => {
