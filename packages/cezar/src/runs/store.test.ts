@@ -3260,6 +3260,39 @@ describe('RunStore — index lock failures', () => {
   });
 });
 
+describe('RunStore — dispatch persistence', () => {
+  it('round-trips dispatch metadata with a parent workflow step ID longer than 200 characters', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cez-dispatch-store-'));
+    try {
+      const store = RunStore.open(dir);
+      const step = { id: `implementation-${'step-'.repeat(42)}first`, name: 'Implementation', prompt: '{{task}}' };
+      const parent = store.createRun({
+        title: 'Implement', workflow: 'custom', task: 'Implement',
+        steps: [{ id: step.id, name: step.name, kind: 'agent' }],
+      });
+      store.updateRun(parent.id, {
+        workflowDef: { name: 'custom', source: 'file', steps: [step] },
+        dispatch: { rootRunId: parent.id },
+      });
+      const child = store.createRun({ title: 'Review', workflow: 'quick-task', task: 'Review', steps: [] });
+      const dispatch = {
+        rootRunId: parent.id,
+        parentRunId: parent.id,
+        parentStepId: step.id,
+        kind: 'review' as const,
+        reviewOf: ['feature/implementation'],
+        budgetUsd: 2.5,
+      };
+      store.updateRun(child.id, { dispatch });
+      store.flush({ throwOnError: true });
+
+      const reopened = RunStore.open(dir);
+      expect(reopened.getRun(parent.id)?.workflowDef?.steps).toEqual([step]);
+      expect(reopened.getRun(child.id)?.dispatch).toEqual(dispatch);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
 describe('step tool-policy persistence', () => {
   it('round-trips effective grants while keeping older steps without a policy readable', () => {
     const dir = mkdtempSync(join(tmpdir(), 'cez-step-policy-'));
