@@ -246,3 +246,37 @@ it('renders an agent-dispatched child and grandchild with their connecting edges
     'Edge from child:child-1 to child:child-2',
   ])))
 })
+
+it('centers a dispatched grandchild hub under its represented workflow node', async () => {
+  const parent = run({
+    workflowDef: {
+      ...DEF,
+      graph: {
+        nodes: [
+          { id: 'start', type: 'start' },
+          { id: 'nested', type: 'workflow', name: 'Nested workflow', workflow: 'verify' },
+          { id: 'end', type: 'end', status: 'success' },
+        ],
+        edges: [{ from: 'start', to: 'nested' }, { from: 'nested.done', to: 'end' }],
+      },
+    },
+    steps: [step('nested')],
+    graphState: { loops: {}, taken: [], outputs: { nested: { runId: 'child-1' } } },
+  })
+  const { container } = renderGraph(parent, [
+    run({ id: 'child-1', dispatch: { rootRunId: 'r1', parentRunId: 'r1', parentStepId: 'nested' } }),
+    run({ id: 'child-2', dispatch: { rootRunId: 'r1', parentRunId: 'child-1' } }),
+  ])
+
+  await waitFor(() => expect(edgeLabels(container)).toContain('Edge from child-hub:nested to child:child-2'))
+  expect(screen.getByRole('link', { name: 'Open the subtask for Nested workflow' }).getAttribute('href'))
+    .toBe('/tasks/child-1/graph')
+
+  const workflow = container.querySelector<HTMLElement>('.react-flow__node[data-id="nested"]')!
+  const hub = container.querySelector<HTMLElement>('.react-flow__node[data-id="child-hub:nested"]')!
+  const card = workflow.querySelector<HTMLElement>('[data-node-type="workflow"] > div')!
+  // jsdom has no layout. Read the rendered positions and card width from their inline styles.
+  const x = (node: HTMLElement) => Number.parseFloat(node.style.transform.replace('translate(', ''))
+  const hubCenterOffset = x(hub) - x(workflow) + 4 // Half the width of the 8px hub dot.
+  expect(hubCenterOffset).toBe(Number.parseFloat(card.style.width) / 2)
+})
