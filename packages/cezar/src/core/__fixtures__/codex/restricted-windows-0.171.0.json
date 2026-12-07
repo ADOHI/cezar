@@ -1,0 +1,2637 @@
+{
+  "initialize": {
+    "userAgent": "cezar/0.171.0 (Windows 10.0.26300; x86_64) unknown (cezar; 0.1.0)",
+    "codexHome": "C:\\Cezar\\isolated",
+    "platformFamily": "windows",
+    "platformOs": "windows"
+  },
+  "config/read": {
+    "config": {
+      "approval_policy": "never",
+      "sandbox_mode": "read-only",
+      "web_search": "disabled",
+      "features": {
+        "code_mode": false,
+        "multi_agent_v2": false,
+        "network_proxy": null,
+        "apps": false,
+        "browser_use": false,
+        "browser_use_external": false,
+        "browser_use_full_cdp_access": false,
+        "computer_use": false,
+        "goals": false,
+        "hooks": false,
+        "image_generation": false,
+        "in_app_browser": false,
+        "js_repl": false,
+        "multi_agent": false,
+        "plugins": false,
+        "remote_control": false,
+        "remote_plugin": false,
+        "shell_snapshot": false,
+        "shell_tool": false,
+        "skill_mcp_dependency_install": false,
+        "tool_suggest": false,
+        "unified_exec_tty": false,
+        "view_image": false,
+        "workspace_dependencies": false,
+        "api_key_cyber_access_programs": true,
+        "api_key_model_discovery": true,
+        "auth_elicitation": true,
+        "background_paginated_rollout_migration": false,
+        "codex_apps_mcp_2026_07_28": false,
+        "daybreak_program_propagation": false,
+        "mcp_2026_07_28": false,
+        "mcp_connection_sharing": false,
+        "mcp_lazy_stdio_startup": false,
+        "mcp_shared_repl_cwd": false,
+        "memories": false,
+        "mentions_v2": true,
+        "windows_sandbox_service": false
+      },
+      "mcp_servers": {},
+      "plugins": {},
+      "hooks": null,
+      "apps": null,
+      "browser_use": null,
+      "computer_use": null,
+      "notify": null
+    },
+    "layers": [
+      {
+        "name": {
+          "type": "user",
+          "file": "C:\\Cezar\\isolated\\config.toml",
+          "profile": null
+        },
+        "version": "sha256:d3357ae3da612da62d867cfe22502d73bab2110ce3bc51cd8f4a8583395a4a02",
+        "config": {
+          "model": "gpt-5.5",
+          "model_provider": "stub",
+          "cli_auth_credentials_store": "file",
+          "approval_policy": "never",
+          "sandbox_mode": "read-only",
+          "web_search": "disabled",
+          "check_for_update_on_startup": false,
+          "model_providers": {
+            "stub": {
+              "name": "Local test",
+              "base_url": "http://127.0.0.1:32123/v1",
+              "wire_api": "responses",
+              "env_key": "STUB_KEY",
+              "requires_openai_auth": false
+            }
+          },
+          "agents": {
+            "enabled": false
+          },
+          "features": {
+            "shell_tool": false,
+            "view_image": false,
+            "hooks": false,
+            "multi_agent": false,
+            "multi_agent_v2": false,
+            "goals": false,
+            "unified_exec_tty": false,
+            "shell_snapshot": false,
+            "remote_plugin": false,
+            "remote_control": false,
+            "tool_suggest": false,
+            "image_generation": false,
+            "js_repl": false,
+            "code_mode": false,
+            "apps": false,
+            "plugins": false,
+            "browser_use": false,
+            "browser_use_external": false,
+            "browser_use_full_cdp_access": false,
+            "computer_use": false,
+            "in_app_browser": false,
+            "skill_mcp_dependency_install": false,
+            "workspace_dependencies": false
+          },
+          "projects": {
+            "C:\\Cezar\\repo": {
+              "trust_level": "untrusted"
+            }
+          },
+          "shell_environment_policy": {
+            "inherit": "none",
+            "set": {
+              "HOME": "C:\\Cezar\\isolated\\shell-home",
+              "PATH": "C:\\Program Files\\Git\\cmd;C:\\Program Files\\GitHub CLI;C:\\Users\\fixture\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\node_modules\\@openai\\codex-win32-x64\\vendor\\x86_64-pc-windows-msvc\\codex-path;C:\\WINDOWS\\System32",
+              "GIT_CONFIG_NOSYSTEM": "1",
+              "GIT_CONFIG_GLOBAL": "NUL",
+              "GIT_CONFIG_COUNT": "4",
+              "GIT_CONFIG_KEY_0": "core.fsmonitor",
+              "GIT_CONFIG_VALUE_0": "false",
+              "GIT_CONFIG_KEY_1": "core.pager",
+              "GIT_CONFIG_VALUE_1": "cat",
+              "GIT_CONFIG_KEY_2": "core.hooksPath",
+              "GIT_CONFIG_VALUE_2": "NUL",
+              "GIT_CONFIG_KEY_3": "protocol.allow",
+              "GIT_CONFIG_VALUE_3": "never",
+              "GIT_NO_LAZY_FETCH": "1",
+              "GIT_TERMINAL_PROMPT": "0",
+              "GIT_OPTIONAL_LOCKS": "0",
+              "GH_PROMPT_DISABLED": "1",
+              "GH_PAGER": "cat",
+              "GH_BROWSER": "false",
+              "RIPGREP_CONFIG_PATH": ""
+            }
+          }
+        }
+      },
+      {
+        "name": {
+          "type": "system",
+          "file": "C:\\ProgramData\\OpenAI\\Codex\\config.toml"
+        },
+        "version": "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+        "config": {}
+      }
+    ]
+  },
+  "configRequirements/read": {
+    "supportsIndependentSpeedModes": true,
+    "requirements": null
+  },
+  "hooks/list": {
+    "data": [
+      {
+        "cwd": "C:\\Cezar\\repo",
+        "hooks": [],
+        "warnings": [],
+        "errors": []
+      }
+    ]
+  },
+  "mcpServerStatus/list": {
+    "data": [],
+    "nextCursor": null
+  },
+  "experimentalFeature/list": [
+    {
+      "data": [
+        {
+          "name": "analytics_plan_history",
+          "stage": "beta",
+          "enabled": false
+        },
+        {
+          "name": "cli_resume_account_check",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "daemon_auto_start",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "tui_workspace",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "tui_multi_backend",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "tui_extensions_statusline",
+          "stage": "beta",
+          "enabled": false
+        },
+        {
+          "name": "app_server_websocket_compression",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "transcript_v2",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "undo",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "shell_tool",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "view_image",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "multi_env_copy_file",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "sleep_tool",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "secret_auth_storage",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "unified_exec",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "unified_exec_tty",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "shell_zsh_fork",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "unified_exec_zsh_fork",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "shell_snapshot",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "login_shell_package_path",
+          "stage": "beta",
+          "enabled": false
+        },
+        {
+          "name": "powershell_shell_version",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "shell_snapshot_v2",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "deferred_executor",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "per_environment_context",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "cwd_relative_turn_diffs",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "js_repl",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "content_item_kinds",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "untrusted_as_tool_output",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "executed_tool_call_metadata",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "stable_environment_tools",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "code_mode",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "code_mode_tool_search",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "code_mode_buffered_exec",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "code_mode_host",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "code_mode_host_grpc",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "code_mode_host_output_truncation",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "code_mode_prewarm",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "restored_history_prewarm",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "code_mode_interrupt",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "code_mode_tool_description_first",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "instant_interrupt",
+          "stage": "underDevelopment",
+          "enabled": true
+        },
+        {
+          "name": "interrupt_on_cancel",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "code_mode_only",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "code_mode_only_strict_3p_tools",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "js_repl_tools_only",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "terminal_resize_reflow",
+          "stage": "removed",
+          "enabled": true
+        },
+        {
+          "name": "web_search_request",
+          "stage": "deprecated",
+          "enabled": false
+        },
+        {
+          "name": "web_search_cached",
+          "stage": "deprecated",
+          "enabled": false
+        },
+        {
+          "name": "standalone_web_search",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "hosted_search_policy",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "search_tool",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "codex_git_commit",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "runtime_metrics",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "critical_path_timing",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "sqlite",
+          "stage": "removed",
+          "enabled": true
+        },
+        {
+          "name": "memories",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "external_agent_memory_import",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "local_thread_store_compression",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "local_thread_store_shared_compression",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "background_paginated_rollout_migration",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "chronicle",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "apply_patch_freeform",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "apply_patch_streaming_events",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "apply_patch_preserve_line_endings",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "exec_permission_approvals",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "write_stdin_approval",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "hooks",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "request_permissions_tool",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "use_linux_sandbox_bwrap",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "use_legacy_landlock",
+          "stage": "deprecated",
+          "enabled": false
+        },
+        {
+          "name": "request_rule",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "experimental_windows_sandbox",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "elevated_windows_sandbox",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "windows_sandbox_service",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "prefer_mxc",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "remote_models",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "api_key_model_discovery",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "cli_daybreak",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "api_key_cyber_access_programs",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "daybreak_program_propagation",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "enable_request_compression",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "unbounded_connection_retries",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "network_proxy",
+          "stage": "beta",
+          "enabled": false
+        },
+        {
+          "name": "credential_masking",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "worktrees",
+          "stage": "removed",
+          "enabled": true
+        },
+        {
+          "name": "respect_system_proxy",
+          "stage": "beta",
+          "enabled": false
+        },
+        {
+          "name": "system_proxy_fallback",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "multi_agent",
+          "stage": "deprecated",
+          "enabled": false
+        },
+        {
+          "name": "multi_agent_v2",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "model_catalog_in_context",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "multi_agent_v2_dynamic_tools",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "subagent_thread_environments",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "subagent_default_context_limits",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "defer_mailbox_preemption",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "wake_on_agent_messages",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "agent_message_board",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "agent_message_board_mcp",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "multi_agent_mode",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "enable_fanout",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "apps",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "catalog_apps_instructions",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "psp",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "enable_mcp_apps",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "mcp_2026_07_28",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "mcp_tool_list_changed",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "mcp_connection_sharing",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "mcp_shared_repl_cwd",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "mcp_lazy_stdio_startup",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "multi_environment_mcp",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "apps_early_resource_discovery",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "codex_apps_mcp_2026_07_28",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "mcp_oauth_refresh_coordination",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "use_xaa",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "apps_mcp_path_override",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "tool_search",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "tool_search_always_defer_mcp_tools",
+          "stage": "removed",
+          "enabled": true
+        },
+        {
+          "name": "deferred_tool_world_state",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "command_sessions_world_state",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "incremental_tools",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "incremental_tools_legacy",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "incremental_tools_legacy_gcp",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "suppress_model_change_announcements",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "prediction_preserve_parent_tools",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "incremental_exec_tools",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "non_prefixed_mcp_tool_names",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "unavailable_dummy_tools",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "tool_suggest",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "recommended_plugins",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "plugins",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "simplified_selection_hints",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "executor_capability_discovery",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "executor_capability_discovery_v2",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "skip_host_skill_discovery",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "plugin_hooks",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "in_app_browser",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "browser_annotation_api",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "in_app_chat",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "in_app_dictation",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "in_app_voice",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "in_app_local_automation",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "in_app_updates",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "browser_use",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "browser_use_full_cdp_access",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "browser_use_external",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "computer_use",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "remote_plugin",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "plugin_discovery_prefetch",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "plugin_sharing",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "external_migration",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "image_generation",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "image_generation_animation",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "omit_app_server_notification_media",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "file_backed_tool_audio",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "image_resize_notice",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "unified_image_budget",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "safe_image_decoder",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "resize_all_images",
+          "stage": "removed",
+          "enabled": true
+        },
+        {
+          "name": "item_ids",
+          "stage": "removed",
+          "enabled": true
+        },
+        {
+          "name": "concurrent_reasoning_summaries",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "output_token_replay",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "skill_mcp_dependency_install",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "omit_skill_descriptions",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "skill_search",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "skill_catalog_deltas",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "skill_env_var_dependency_prompt",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "mentions_v2",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "steer",
+          "stage": "removed",
+          "enabled": true
+        },
+        {
+          "name": "default_mode_request_user_input",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "send_async_message",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "send_message_to_user_async",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "terminal_visualization_instructions",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "guardian_approval",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "guardian_include_additional_context",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "guardian_recorded_items",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "guardianv2.thread_context",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "guardian_reuse_parent_compaction",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "guardian_root_handoff_context",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "guardian_native_multi_agent_history",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "guardian_nested_approval_context",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "guardian_enhanced_node_repl_transcripts",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "guardian_node_repl_transcript_images",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "guardian_trust_orchestrator_connectors",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "guardian_conversation_history_tools",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "guardian_denial_reconsideration",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "guardianv2",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "guardianv2_decisions_comparison",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "guardianv3",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "guardian_ext",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "goals",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "token_budget",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "context_management",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "rollout_budget",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "reasoning_effort_override",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "current_time_reminder",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "utc_environment_date",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "nonfatal_clock_read_errors",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "collaboration_modes",
+          "stage": "removed",
+          "enabled": true
+        },
+        {
+          "name": "tool_call_mcp_elicitation",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "auth_elicitation",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "bedrock_setup_wizard",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "gcp_setup_wizard",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "gateway_setup_wizard",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "personality",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "artifact",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "fast_mode",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "ultrafast_mode",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "step_model_switching",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "realtime_conversation",
+          "stage": "removed",
+          "enabled": true
+        },
+        {
+          "name": "remote_control",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "image_detail_original",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "tui_app_server",
+          "stage": "removed",
+          "enabled": true
+        },
+        {
+          "name": "prevent_idle_sleep",
+          "stage": "beta",
+          "enabled": false
+        },
+        {
+          "name": "workspace_owner_usage_nudge",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "responses_websockets",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "responses_websockets_v2",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "remote_compaction_v2",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "async_compaction",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "async_compaction_root_only",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "compaction_image_budget",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "retain_client_developer_messages",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "retain_client_tool_outputs",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "use_agent_identity",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "runtime_agent_instances",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "workspace_dependencies",
+          "stage": "stable",
+          "enabled": false
+        }
+      ],
+      "nextCursor": null
+    },
+    {
+      "data": [
+        {
+          "name": "analytics_plan_history",
+          "stage": "beta",
+          "enabled": false
+        },
+        {
+          "name": "cli_resume_account_check",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "daemon_auto_start",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "tui_workspace",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "tui_multi_backend",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "tui_extensions_statusline",
+          "stage": "beta",
+          "enabled": false
+        },
+        {
+          "name": "app_server_websocket_compression",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "transcript_v2",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "undo",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "shell_tool",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "view_image",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "multi_env_copy_file",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "sleep_tool",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "secret_auth_storage",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "unified_exec",
+          "stage": "stable",
+          "enabled": true
+        },
+        {
+          "name": "unified_exec_tty",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "shell_zsh_fork",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "unified_exec_zsh_fork",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "shell_snapshot",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "login_shell_package_path",
+          "stage": "beta",
+          "enabled": false
+        },
+        {
+          "name": "powershell_shell_version",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "shell_snapshot_v2",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "deferred_executor",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "per_environment_context",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "cwd_relative_turn_diffs",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "js_repl",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "content_item_kinds",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "untrusted_as_tool_output",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "executed_tool_call_metadata",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "stable_environment_tools",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "code_mode",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "code_mode_tool_search",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "code_mode_buffered_exec",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "code_mode_host",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "code_mode_host_grpc",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "code_mode_host_output_truncation",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "code_mode_prewarm",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "restored_history_prewarm",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "code_mode_interrupt",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "code_mode_tool_description_first",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "instant_interrupt",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "interrupt_on_cancel",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "code_mode_only",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "code_mode_only_strict_3p_tools",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "js_repl_tools_only",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "terminal_resize_reflow",
+          "stage": "removed",
+          "enabled": true
+        },
+        {
+          "name": "web_search_request",
+          "stage": "deprecated",
+          "enabled": false
+        },
+        {
+          "name": "web_search_cached",
+          "stage": "deprecated",
+          "enabled": false
+        },
+        {
+          "name": "standalone_web_search",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "hosted_search_policy",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "search_tool",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "codex_git_commit",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "runtime_metrics",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "critical_path_timing",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "sqlite",
+          "stage": "removed",
+          "enabled": true
+        },
+        {
+          "name": "memories",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "external_agent_memory_import",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "local_thread_store_compression",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "local_thread_store_shared_compression",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "background_paginated_rollout_migration",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "chronicle",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "apply_patch_freeform",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "apply_patch_streaming_events",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "apply_patch_preserve_line_endings",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "exec_permission_approvals",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "write_stdin_approval",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "hooks",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "request_permissions_tool",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "use_linux_sandbox_bwrap",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "use_legacy_landlock",
+          "stage": "deprecated",
+          "enabled": false
+        },
+        {
+          "name": "request_rule",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "experimental_windows_sandbox",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "elevated_windows_sandbox",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "windows_sandbox_service",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "prefer_mxc",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "remote_models",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "api_key_model_discovery",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "cli_daybreak",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "api_key_cyber_access_programs",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "daybreak_program_propagation",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "enable_request_compression",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "unbounded_connection_retries",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "network_proxy",
+          "stage": "beta",
+          "enabled": false
+        },
+        {
+          "name": "credential_masking",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "worktrees",
+          "stage": "removed",
+          "enabled": true
+        },
+        {
+          "name": "respect_system_proxy",
+          "stage": "beta",
+          "enabled": false
+        },
+        {
+          "name": "system_proxy_fallback",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "multi_agent",
+          "stage": "deprecated",
+          "enabled": false
+        },
+        {
+          "name": "multi_agent_v2",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "model_catalog_in_context",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "multi_agent_v2_dynamic_tools",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "subagent_thread_environments",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "subagent_default_context_limits",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "defer_mailbox_preemption",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "wake_on_agent_messages",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "agent_message_board",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "agent_message_board_mcp",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "multi_agent_mode",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "enable_fanout",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "apps",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "catalog_apps_instructions",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "psp",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "enable_mcp_apps",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "mcp_2026_07_28",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "mcp_tool_list_changed",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "mcp_connection_sharing",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "mcp_shared_repl_cwd",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "mcp_lazy_stdio_startup",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "multi_environment_mcp",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "apps_early_resource_discovery",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "codex_apps_mcp_2026_07_28",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "mcp_oauth_refresh_coordination",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "use_xaa",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "apps_mcp_path_override",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "tool_search",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "tool_search_always_defer_mcp_tools",
+          "stage": "removed",
+          "enabled": true
+        },
+        {
+          "name": "deferred_tool_world_state",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "command_sessions_world_state",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "incremental_tools",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "incremental_tools_legacy",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "incremental_tools_legacy_gcp",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "suppress_model_change_announcements",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "prediction_preserve_parent_tools",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "incremental_exec_tools",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "non_prefixed_mcp_tool_names",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "unavailable_dummy_tools",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "tool_suggest",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "recommended_plugins",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "plugins",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "simplified_selection_hints",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "executor_capability_discovery",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "executor_capability_discovery_v2",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "skip_host_skill_discovery",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "plugin_hooks",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "in_app_browser",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "browser_annotation_api",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "in_app_chat",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "in_app_dictation",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "in_app_voice",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "in_app_local_automation",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "in_app_updates",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "browser_use",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "browser_use_full_cdp_access",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "browser_use_external",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "computer_use",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "remote_plugin",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "plugin_discovery_prefetch",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "plugin_sharing",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "external_migration",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "image_generation",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "image_generation_animation",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "omit_app_server_notification_media",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "file_backed_tool_audio",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "image_resize_notice",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "unified_image_budget",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "safe_image_decoder",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "resize_all_images",
+          "stage": "removed",
+          "enabled": true
+        },
+        {
+          "name": "item_ids",
+          "stage": "removed",
+          "enabled": true
+        },
+        {
+          "name": "concurrent_reasoning_summaries",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "output_token_replay",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "skill_mcp_dependency_install",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "omit_skill_descriptions",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "skill_search",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "skill_catalog_deltas",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "skill_env_var_dependency_prompt",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "mentions_v2",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "steer",
+          "stage": "removed",
+          "enabled": true
+        },
+        {
+          "name": "default_mode_request_user_input",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "send_async_message",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "send_message_to_user_async",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "terminal_visualization_instructions",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "guardian_approval",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "guardian_include_additional_context",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "guardian_recorded_items",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "guardianv2.thread_context",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "guardian_reuse_parent_compaction",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "guardian_root_handoff_context",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "guardian_native_multi_agent_history",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "guardian_nested_approval_context",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "guardian_enhanced_node_repl_transcripts",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "guardian_node_repl_transcript_images",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "guardian_trust_orchestrator_connectors",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "guardian_conversation_history_tools",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "guardian_denial_reconsideration",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "guardianv2",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "guardianv2_decisions_comparison",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "guardianv3",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "guardian_ext",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "goals",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "token_budget",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "context_management",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "rollout_budget",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "reasoning_effort_override",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "current_time_reminder",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "utc_environment_date",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "nonfatal_clock_read_errors",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "collaboration_modes",
+          "stage": "removed",
+          "enabled": true
+        },
+        {
+          "name": "tool_call_mcp_elicitation",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "auth_elicitation",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "bedrock_setup_wizard",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "gcp_setup_wizard",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "gateway_setup_wizard",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "personality",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "artifact",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "fast_mode",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "ultrafast_mode",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "step_model_switching",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "realtime_conversation",
+          "stage": "removed",
+          "enabled": true
+        },
+        {
+          "name": "remote_control",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "image_detail_original",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "tui_app_server",
+          "stage": "removed",
+          "enabled": true
+        },
+        {
+          "name": "prevent_idle_sleep",
+          "stage": "beta",
+          "enabled": false
+        },
+        {
+          "name": "workspace_owner_usage_nudge",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "responses_websockets",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "responses_websockets_v2",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "remote_compaction_v2",
+          "stage": "removed",
+          "enabled": false
+        },
+        {
+          "name": "async_compaction",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "async_compaction_root_only",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "compaction_image_budget",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "retain_client_developer_messages",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "retain_client_tool_outputs",
+          "stage": "stable",
+          "enabled": false
+        },
+        {
+          "name": "use_agent_identity",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "runtime_agent_instances",
+          "stage": "underDevelopment",
+          "enabled": false
+        },
+        {
+          "name": "workspace_dependencies",
+          "stage": "stable",
+          "enabled": false
+        }
+      ],
+      "nextCursor": null
+    }
+  ],
+  "thread/start": {
+    "thread": {
+      "id": "01900000-0000-7000-8000-000000000001",
+      "environments": [],
+      "extra": null,
+      "sessionId": "01900000-0000-7000-8000-000000000001",
+      "forkedFromId": null,
+      "attachedToThreadId": null,
+      "parentThreadId": null,
+      "preview": "",
+      "ephemeral": false,
+      "section": null,
+      "sectionEnteredAt": null,
+      "projectId": null,
+      "historyMode": "paginated",
+      "modelProvider": "stub",
+      "model": "gpt-5.5",
+      "reasoningEffort": null,
+      "createdAt": 1796543373,
+      "updatedAt": 1796543373,
+      "recencyAt": 1796543373,
+      "status": {
+        "type": "idle"
+      },
+      "path": "C:\\Cezar\\isolated\\sessions\\2026\\12\\06\\rollout-2026-12-06T16-49-33-01900000-0000-7000-8000-000000000001.jsonl",
+      "cwd": "C:\\Cezar\\repo",
+      "cliVersion": "0.171.0",
+      "originator": "cezar",
+      "source": "vscode",
+      "canAcceptDirectInput": true,
+      "threadSource": null,
+      "agentNickname": null,
+      "agentRole": null,
+      "gitInfo": null,
+      "name": null,
+      "daybreakEnabled": null,
+      "turns": []
+    },
+    "model": "gpt-5.5",
+    "modelProvider": "stub",
+    "serviceTier": null,
+    "disabledPluginIds": [],
+    "cwd": "C:\\Cezar\\repo",
+    "runtimeWorkspaceRoots": [],
+    "instructionSources": [],
+    "approvalPolicy": "never",
+    "approvalsReviewer": "user",
+    "sandbox": {
+      "type": "readOnly",
+      "networkAccess": false
+    },
+    "activePermissionProfile": null,
+    "reasoningEffort": null,
+    "multiAgentMode": "explicitRequestOnly"
+  },
+  "thread/resume": {
+    "thread": {
+      "id": "01900000-0000-7000-8000-000000000001",
+      "environments": [
+        {
+          "environmentId": "local",
+          "cwd": "C:\\Cezar\\repo",
+          "runtimeWorkspaceRoots": [
+            "C:\\Cezar\\repo"
+          ]
+        }
+      ],
+      "extra": null,
+      "sessionId": "01900000-0000-7000-8000-000000000001",
+      "forkedFromId": null,
+      "attachedToThreadId": null,
+      "parentThreadId": null,
+      "preview": "Exercise the test tool calls.",
+      "ephemeral": false,
+      "section": null,
+      "sectionEnteredAt": null,
+      "projectId": null,
+      "historyMode": "paginated",
+      "modelProvider": "stub",
+      "model": "gpt-5.5",
+      "reasoningEffort": null,
+      "createdAt": 1796543373,
+      "updatedAt": 1796543374,
+      "recencyAt": 1796543374,
+      "status": {
+        "type": "idle"
+      },
+      "path": "\\\\?\\C:\\Cezar\\isolated\\sessions\\2026\\12\\06\\rollout-2026-12-06T16-49-33-01900000-0000-7000-8000-000000000001.jsonl",
+      "cwd": "C:\\Cezar\\repo",
+      "cliVersion": "0.171.0",
+      "originator": "cezar",
+      "source": "vscode",
+      "canAcceptDirectInput": true,
+      "threadSource": null,
+      "agentNickname": null,
+      "agentRole": null,
+      "gitInfo": null,
+      "name": null,
+      "daybreakEnabled": null,
+      "turns": [
+        {
+          "id": "01900000-0000-7000-8000-000000000001",
+          "rootTurnId": "01900000-0000-7000-8000-000000000001",
+          "items": [
+            {
+              "type": "userMessage",
+              "id": "01900000-0000-7000-8000-000000000001",
+              "clientId": null,
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Exercise the test tool calls.",
+                  "text_elements": []
+                }
+              ],
+              "startedAtMs": 1796543374097,
+              "completedAtMs": 1796543374097
+            },
+            {
+              "type": "dynamicToolCall",
+              "id": "call_4",
+              "namespace": null,
+              "tool": "cezar_read",
+              "arguments": {
+                "tool": "Bash",
+                "command": "git status; touch C:\\Cezar\\repo\\FORBIDDEN"
+              },
+              "status": "failed",
+              "contentItems": [
+                {
+                  "type": "inputText",
+                  "text": "cezar denied or could not complete this read: command is outside this step’s approved read-only Bash grant"
+                }
+              ],
+              "success": false,
+              "durationMs": 3,
+              "startedAtMs": 1796543374431,
+              "completedAtMs": 1796543374435
+            },
+            {
+              "type": "dynamicToolCall",
+              "id": "call_5",
+              "namespace": null,
+              "tool": "cezar_read",
+              "arguments": {
+                "tool": "Read",
+                "path": "a.txt"
+              },
+              "status": "completed",
+              "contentItems": [
+                {
+                  "type": "inputText",
+                  "text": "ACTUAL_FILE_CONTENT_7354efee-db72-401c-9c68-f99872feb3d4"
+                }
+              ],
+              "success": true,
+              "durationMs": 5,
+              "startedAtMs": 1796543374540,
+              "completedAtMs": 1796543374545
+            },
+            {
+              "type": "agentMessage",
+              "moderation": null,
+              "id": "msg_6",
+              "text": "DONE",
+              "phase": null,
+              "memoryCitation": null,
+              "delivery": null,
+              "questions": null,
+              "startedAtMs": 1796543374607,
+              "completedAtMs": 1796543374607
+            }
+          ],
+          "itemsView": "full",
+          "status": "completed",
+          "error": null,
+          "startedAt": 1796543373,
+          "completedAt": 1796543374,
+          "durationMs": 762
+        }
+      ]
+    },
+    "model": "gpt-5.5",
+    "modelProvider": "stub",
+    "serviceTier": null,
+    "disabledPluginIds": [],
+    "cwd": "C:\\Cezar\\repo",
+    "runtimeWorkspaceRoots": [
+      "C:\\Cezar\\repo"
+    ],
+    "instructionSources": [],
+    "approvalPolicy": "never",
+    "approvalsReviewer": "user",
+    "sandbox": {
+      "type": "readOnly",
+      "networkAccess": false
+    },
+    "activePermissionProfile": null,
+    "reasoningEffort": null,
+    "collaborationMode": {
+      "mode": "default",
+      "settings": {
+        "model": "gpt-5.5",
+        "reasoning_effort": null,
+        "developer_instructions": null
+      }
+    },
+    "multiAgentMode": "explicitRequestOnly",
+    "initialTurnsPage": null,
+    "turnsBackwardsCursor": "{\"requestedThreadId\":\"01900000-0000-7000-8000-000000000001\",\"rolloutOrdinal\":1,\"includeAnchor\":true,\"scope\":{\"kind\":\"turns\"}}",
+    "itemsBackwardsCursor": "{\"requestedThreadId\":\"01900000-0000-7000-8000-000000000001\",\"rolloutOrdinal\":31,\"includeAnchor\":true,\"scope\":{\"kind\":\"itemsByCreatedAtOrdinal\"}}"
+  }
+}

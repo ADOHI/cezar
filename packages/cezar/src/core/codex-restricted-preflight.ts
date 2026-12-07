@@ -1,10 +1,11 @@
-import { resolve } from 'node:path';
+import { resolve, win32 } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { CodexToolPolicyError } from './codex-tool-policy.ts';
 import type { RestrictedCodexHome } from './codex-restricted-home.ts';
 
 import { CODEX_DISABLED_FEATURES } from './codex-restricted-policy.ts';
+import { sameWindowsPath } from './codex-restricted-windows.ts';
 const object = z.record(z.string(), z.unknown());
 const configResponse = z.object({
   config: object,
@@ -23,16 +24,17 @@ export const CODEX_VERIFIED_MIN: readonly [number, number, number] = [0, 169, 0]
  * Returns whether the version is the static-list baseline that needs no feature listing.
  */
 export function verifyRestrictedCodexIdentity(value: unknown, home: RestrictedCodexHome): { baseline: boolean } {
-  const identity = z.object({ userAgent: z.string(), codexHome: z.string(), platformOs: z.enum(['macos', 'linux']) }).safeParse(value);
+  const windows = process.platform === 'win32';
+  const identity = z.object({ userAgent: z.string(), codexHome: z.string(), platformOs: windows ? z.literal('windows') : z.enum(['macos', 'linux']) }).safeParse(value);
   // SemVer: `-prerelease` and `+build` are the only suffixes; anything else is not a version we know.
   const version = identity.success ? /^cezar\/(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?(?=\s|$)/.exec(identity.data.userAgent) : null;
   const parts = version ? [Number(version[1]), Number(version[2]), Number(version[3])] : undefined;
   const order = parts ? (parts[0]! - CODEX_VERIFIED_MIN[0]) || (parts[1]! - CODEX_VERIFIED_MIN[1]) || (parts[2]! - CODEX_VERIFIED_MIN[2]) : -1;
   // A 0.169.0 prerelease predates the verified build and its feature listing, so it ranks below it.
   if (!identity.success || order < 0 || (order === 0 && version![4])) fail(`the installed Codex protocol has not been verified (needs Codex ${CODEX_VERIFIED_MIN.join('.')} or newer)`);
-  if (resolve(identity.data.codexHome) !== home.path) fail('Codex did not use the isolated account home');
+  if (windows ? !sameWindowsPath(identity.data.codexHome, home.path) : resolve(identity.data.codexHome) !== home.path) fail('Codex did not use the isolated account home');
   // Only the exact 0.169.0 build is the static-list baseline; a `+build` of it or anything newer is checked live.
-  return { baseline: order === 0 && !version![5] };
+  return { baseline: !windows && order === 0 && !version![5] };
 }
 
 const featureList = z.object({
@@ -77,9 +79,12 @@ export function verifyRestrictedCodexConfig(value: unknown, home: RestrictedCode
     if (!map.success || Object.keys(map.data).length) fail(`native ${key} are present`);
   }
   for (const key of ['hooks', 'apps', 'browser_use', 'computer_use', 'notify']) if (config[key] != null) fail(`native ${key} are present`);
-  if (!layers.some(layer => layer.name.type === 'user' && layer.name.file === `${home.path}/config.toml`)) fail('the isolated config layer is missing');
+  const isolatedConfig = (file: string | undefined): boolean => process.platform === 'win32'
+    ? file !== undefined && sameWindowsPath(file, win32.join(home.path, 'config.toml'))
+    : file === `${home.path}/config.toml`;
+  if (!layers.some(layer => layer.name.type === 'user' && isolatedConfig(layer.name.file))) fail('the isolated config layer is missing');
   for (const layer of layers) {
-    if (layer.name.type === 'user' && layer.name.file === `${home.path}/config.toml`) {
+    if (layer.name.type === 'user' && isolatedConfig(layer.name.file)) {
       if (!isDeepStrictEqual(layer.config, JSON.parse(JSON.stringify(home.config)))) fail('the isolated configuration changed before startup');
       continue;
     }
@@ -115,5 +120,5 @@ export function verifyRestrictedCodexServices(hooks: unknown, mcp: unknown): voi
 
 export function verifyRestrictedCodexThread(value: unknown, cwd: string): void {
   const thread = z.object({ approvalPolicy: z.literal('never'), cwd: z.string(), sandbox: z.object({ type: z.literal('readOnly'), networkAccess: z.literal(false) }) }).safeParse(value);
-  if (!thread.success || resolve(thread.data.cwd) !== resolve(cwd)) fail('the thread did not retain its sandbox and approval policy');
+  if (!thread.success || (process.platform === 'win32' ? !sameWindowsPath(thread.data.cwd, resolve(cwd)) : resolve(thread.data.cwd) !== resolve(cwd))) fail('the thread did not retain its sandbox and approval policy');
 }

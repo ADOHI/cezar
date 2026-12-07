@@ -164,8 +164,12 @@ Notable fields (full doc-comments in the source):
   Bash sandbox, a Codex manager's does not, so a sandbox network allowlist does not cover it. Under
   `CEZ_CODEX_NETWORK=0` only `offlinePrograms` run (a manager's: `cez-manager` and its pipe filters).
   Every program, there and in the read broker, is resolved from absolute `PATH` entries only, never
-  the working directory. Restricted Codex refuses Windows today. The dormant Windows path uses
-  `taskkill /T` to walk a live stage's tree. Async teardown can race with pid reuse. Synchronous
+  the working directory. On Windows, the app-server and broker children start in a dedicated,
+  ACL-verified directory in the isolated Codex state. The thread still receives its workspace cwd.
+  The broker passes Git the workspace with `-C`, passes ripgrep an absolute target, and gives
+  GitHub CLI an explicit repository or an unambiguous, validated remote. Manager `--file` paths
+  remain relative to the manager workdir. Windows uses `taskkill /T` to walk a live stage's tree.
+  Async teardown can race with pid reuse. Synchronous
   teardown at server exit keeps the stage's handle open. If a reader quits, the writer is killed
   by handle and its descendants survive. A child that holds stdout open after its stage exits
   keeps the call to its timeout and survives.
@@ -173,22 +177,24 @@ Notable fields (full doc-comments in the source):
   `--resume` ("Continue" after a run ends).
 
 **Restricted Codex execution** — `codex-restricted-policy.ts` snapshots the grant. The runner
-accepts Codex 0.169.0 or newer on macOS/Linux, validates the isolated config and its layers,
+accepts Codex 0.169.0 or newer on macOS, Linux and Windows, validates the isolated config and its layers,
 requires no hooks/MCP and no managed requirements beyond ones that only narrow (a workspace's
 login methods and features forced off; its model-only `enterpriseManaged` layer is accepted), and
 verifies thread sandbox/approval settings before the first model turn. A 0.169.0 prerelease is
-refused; only the exact 0.169.0 build relies on the static list. Any other version (newer, or a
-`+build`) also reads every page of `experimentalFeature/list`, disables every enabled, non-`removed` feature for the thread (a newer
+refused. The exact 0.169.0 build relies on the static list on macOS and Linux. Windows and all newer
+or `+build` versions also read every page of `experimentalFeature/list` and disable every enabled, non-`removed` feature for the thread (a newer
 Codex may add a native tool the static list does not know) and re-reads the thread's list; only
 `unified_exec`, which 0.170.0 keeps on and which has no shell or environment to run in, may stay
 on. Only flagged features can be disabled: a tool a future Codex adds without a feature flag is
 invisible to this check. Older versions, active system policy, unavailable controls and ambiguous legacy graph policies
-fail closed.
+fail closed. Windows also refuses if it cannot verify local paths, isolated state and working directory ACLs, or the account's credential link.
 
 Restricted steps use a separate account-and-cwd state directory under `cezarHomeDir()/codex-restricted/`.
 Only supported model/provider settings and the selected account's file-backed authentication
 travel; native hooks, rules, plugins and private MCP configuration do not. An auth symlink lets
-native refresh update the selected account. Keyring-only authentication and unsupported provider
+native refresh update the selected account. On Windows, a refreshable OAuth file login requires
+permission to create file symlinks. A verified same-volume hardlink can carry a static API key.
+Keyring-only authentication and unsupported provider
 settings may be unavailable; cezar never silently picks another account. `CEZ_DRY_RUN=1` loads
 neither native credentials nor native config.
 
@@ -199,7 +205,9 @@ approval/permission/MCP requests are denied; unknown requests return an RPC erro
 `cezar_read` tool alone executes granted Read/Grep/Glob operations and supported read-only
 git/GitHub commands. It validates arguments at execution, starts no shell or PTY, closes stdin,
 bounds concurrency/output/time and aborts processes when the session closes. Files must remain
-inside cwd/additional read roots; Read accepts regular files up to 2 MB. Grep/Glob need `rg`.
+inside cwd/additional read roots; Read accepts regular files up to 2 MB. Windows Read and manager
+`--file` require local paths, reject reparse points, compare canonical paths with case preserved,
+and verify the opened file's identity before reading. Grep/Glob need `rg`.
 `CEZ_CODEX_NETWORK=0` also denies brokered GitHub reads. Write, push, PR mutation, arbitrary HTTP,
 interpreters, jq/templates and shell syntax are unavailable. GitHub positional repositories, explicit
 `--repo` values and inferred Git remote hosts must match github.com or `GH_HOST`; enterprise

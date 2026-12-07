@@ -1,11 +1,14 @@
 import { execFile, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { accessSync, constants, constants as fsConstants, statSync } from 'node:fs';
-import { open, realpath } from 'node:fs/promises';
-import { isAbsolute, posix, relative, resolve, sep, win32 } from 'node:path';
+import { lstat, open, readdir, realpath } from 'node:fs/promises';
+import { dirname, isAbsolute, posix, relative, resolve, sep, win32 } from 'node:path';
 import { z } from 'zod';
+import { parseRemote } from '../git-remotes.ts';
+import { cezarHomeDir } from '../paths.ts';
 import type { AgentRunSpec } from './agent-runner.ts';
 import { hasSignallablePid } from './child-kill-guard.ts';
 import { codexBashArgv, codexGithubOperands, type CodexRestrictedPolicy } from './codex-restricted-policy.ts';
+import { isWindowsLocalPath, openWindowsRead, resolveWindowsExecutable, windowsReadInput, windowsReadWithin } from './codex-restricted-windows.ts';
 
 const path = z.string().min(1).max(4_096);
 const requestSchema = z.discriminatedUnion('tool', [
@@ -85,10 +88,10 @@ export function killStage(child: ChildProcess, opts: { sync?: boolean; tree?: bo
     hardKill(child);
     return;
   }
-  // Dormant in production while codex-app-server-runner.ts refuses restricted Codex on Windows.
   const { file, args } = plan.taskkill;
+  const options = { cwd: win32.dirname(file), stdio: 'ignore' as const, windowsHide: true, timeout: TASKKILL_TIMEOUT_MS };
   if (opts.sync) {
-    try { (opts.spawnSync ?? spawnSync)(file, args, { stdio: 'ignore', windowsHide: true, timeout: TASKKILL_TIMEOUT_MS }); } catch { /* fall through */ }
+    try { (opts.spawnSync ?? spawnSync)(file, args, options); } catch { /* fall through */ }
     hardKill(child);
     return;
   }
@@ -107,7 +110,7 @@ export function killStage(child: ChildProcess, opts: { sync?: boolean; tree?: bo
   bound = setTimeout(then, TASKKILL_TIMEOUT_MS);
   bound.unref?.();
   try {
-    (opts.spawn ?? spawn)(file, args, { stdio: 'ignore', windowsHide: true, timeout: TASKKILL_TIMEOUT_MS }).on('exit', then).on('error', then);
+    (opts.spawn ?? spawn)(file, args, options).on('exit', then).on('error', then);
   } catch {
     then();
   }
@@ -151,21 +154,15 @@ export function liveStageCount(): number {
  * PATH entry (`.`) does the same anywhere.
  */
 export function resolveProgram(bin: string, env: Record<string, string | undefined>, platform: NodeJS.Platform = process.platform): string | undefined {
-  const windows = platform === 'win32';
-  const paths = windows ? win32 : posix;
-  if (paths.isAbsolute(bin)) return bin;
+  if (platform === 'win32') return resolveWindowsExecutable(bin, env.PATH ?? env.Path ?? '');
+  if (posix.isAbsolute(bin)) return bin;
   if (bin.includes('/') || bin.includes('\\')) return undefined;
-  const search = env.PATH ?? env.Path ?? '';
-  const extensions = windows ? [...(env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean), ''] : [''];
-  for (const entry of search.split(windows ? ';' : ':')) {
-    const dir = windows ? entry.replace(/^"(.*)"$/, '$1') : entry;
-    if (!paths.isAbsolute(dir)) continue;
-    for (const extension of extensions) {
-      const candidate = paths.join(dir, bin + extension);
-      try {
-        if (statSync(candidate).isFile()) { accessSync(candidate, fsConstants.X_OK); return candidate; }
-      } catch { /* not here */ }
-    }
+  for (const dir of (env.PATH ?? env.Path ?? '').split(':')) {
+    if (!posix.isAbsolute(dir)) continue;
+    const candidate = posix.join(dir, bin);
+    try {
+      if (statSync(candidate).isFile()) { accessSync(candidate, fsConstants.X_OK); return candidate; }
+    } catch { /* not here */ }
   }
   return undefined;
 }
@@ -211,6 +208,9 @@ export function runPipeline(pipeline: readonly string[][], stdin: string | undef
   const resolved: string[][] = [];
   for (const [bin, ...args] of pipeline) {
     const path = lookup(bin!);
+    if (process.platform === 'win32' && (!path || !isWindowsLocalPath(path) || win32.extname(path).toLowerCase() !== '.exe')) {
+      return Promise.resolve({ ok: false, text: `cezar: \`${bin}\` requires a native .exe on the approved Windows PATH` });
+    }
     if (!path) return Promise.resolve({ ok: false, text: `cezar: \`${bin}\` was not found on PATH` });
     resolved.push([path, ...args]);
   }
@@ -310,9 +310,44 @@ export function runPipeline(pipeline: readonly string[][], stdin: string | undef
 export type CodexReadResult = { success: boolean; contentItems: Array<{ type: 'inputText'; text: string }> };
 const RESULT_CAP = 64_000;
 const TRUNCATED = '\n[cezar: output truncated; narrow the pattern, path or range]';
+const OUTSIDE_ROOTS = 'path is outside this step’s read roots';
 const result = (success: boolean, text: string): CodexReadResult => ({
   success, contentItems: [{ type: 'inputText', text: text.length > RESULT_CAP ? text.slice(0, RESULT_CAP) + TRUNCATED : text }],
 });
+
+const WINDOWS_GIT_MODULE = /\.(?:dll|drv|ocx|cpl|ax|acm|exe|com)$/i;
+class WindowsGitCwdError extends Error {}
+
+async function checkWindowsGitDirectory(directory: string): Promise<void> {
+  const entries = await readdir(directory).catch(() => {
+    throw new WindowsGitCwdError(`cannot inspect Windows Git working directory "${directory}" for executable modules`);
+  });
+  const module = entries.find(entry => WINDOWS_GIT_MODULE.test(entry));
+  if (module) throw new WindowsGitCwdError(`Windows Git refuses "${module}" in working directory "${directory}" because the Windows loader can search it`);
+}
+
+/** Check -C and the worktree root before Git can enter either directory. */
+async function windowsGitCeiling(cwd: string): Promise<string | undefined> {
+  await checkWindowsGitDirectory(cwd);
+  let worktree = cwd;
+  for (let directory = cwd; ; directory = win32.dirname(directory)) {
+    // A worktree's .git can be either a directory or a pointer file.
+    const marker = await lstat(win32.join(directory, '.git')).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw new WindowsGitCwdError(`cannot verify the Windows Git worktree at "${directory}"`);
+      return undefined;
+    });
+    if (marker) {
+      if (directory !== cwd) await checkWindowsGitDirectory(directory);
+      worktree = directory;
+      break;
+    }
+    if (win32.dirname(directory) === directory) break;
+  }
+  // If Git skips an invalid marker, it must not fall through to an unchecked ancestor.
+  const ceiling = win32.dirname(worktree);
+  if (ceiling.includes(win32.delimiter)) throw new WindowsGitCwdError(`cannot bound Windows Git discovery above "${worktree}"`);
+  return ceiling === worktree ? undefined : ceiling;
+}
 
 export class CodexReadBroker {
   private readonly allowedRoots: Promise<string[]>;
@@ -324,8 +359,7 @@ export class CodexReadBroker {
     spec: Pick<AgentRunSpec, 'cwd' | 'additionalDirectories'>,
     private readonly env: NodeJS.ProcessEnv,
     private readonly githubReadsAllowed = true,
-    /** Tests shorten both; the backstop only fires when the command's own timeout failed to. */
-    private readonly limits: { shellTimeoutMs?: number; backstopMs?: number } = {},
+    private readonly options: { windowsProcessCwd?: string; shellTimeoutMs?: number; backstopMs?: number } = {},
   ) {
     this.cwd = realpath(spec.cwd);
     void this.cwd.catch(() => {});
@@ -336,24 +370,44 @@ export class CodexReadBroker {
   close(): void { this.aborter.abort(); }
 
   private async allowedPath(path: string): Promise<string> {
-    const absolute = await realpath(resolve(await this.cwd, path));
+    const windows = process.platform === 'win32';
+    const cwd = await this.cwd;
+    const input = windows ? windowsReadInput(cwd, path) : resolve(cwd, path);
+    const absolute = await realpath(input);
     const roots = await this.allowedRoots;
     if (!roots.some(root => {
+      // Real paths retain their on-disk casing, including in case-sensitive Windows directories.
+      if (windows) return windowsReadWithin(root, absolute);
       const rel = relative(root, absolute);
       return rel === '' || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`));
-    })) throw new Error('path is outside this step’s read roots');
+    })) throw new Error(OUTSIDE_ROOTS);
     return absolute;
   }
 
-  private async execute(argv: readonly string[], truncate = true): Promise<string> {
+  private windowsProcessCwd(): string {
+    const cwd = this.options.windowsProcessCwd;
+    if (!cwd || !isWindowsLocalPath(cwd)) throw new Error('the isolated Windows working directory could not be verified');
+    return cwd;
+  }
+
+  private async execute(argv: readonly string[], truncate = true, env = this.env): Promise<string> {
     if (this.aborter.signal.aborted) throw new Error('session is closed');
-    const cwd = await this.cwd;
-    const [name, ...args] = argv;
-    const bin = resolveProgram(name!, this.env);
+    const [name, ...operands] = argv;
+    const windows = process.platform === 'win32';
+    const bin = windows ? resolveWindowsExecutable(name!, this.env.PATH ?? '', await this.allowedRoots) : resolveProgram(name!, this.env);
+    if (windows && !bin) throw new Error(`\`${name}\` requires a native .exe on the approved Windows PATH`);
     if (!bin) throw new Error(`\`${name}\` was not found on PATH`);
+    const cwd = windows ? this.windowsProcessCwd() : await this.cwd;
+    let args = operands;
+    if (windows && name === 'git') {
+      const workspace = await this.cwd;
+      const ceiling = await windowsGitCeiling(workspace);
+      env = { ...env, GIT_CEILING_DIRECTORIES: ceiling };
+      args = ['-C', workspace, ...operands];
+    }
     return new Promise((done, fail) => {
       // stdin is closed; there is no shell, PTY or reusable interactive process.
-      const child = execFile(bin!, args, { cwd, env: this.env, timeout: 15_000, maxBuffer: 256_000, encoding: 'utf8', signal: this.aborter.signal }, (err, stdout, stderr) => {
+      const child = execFile(bin, args, { cwd, env, timeout: 15_000, maxBuffer: 256_000, encoding: 'utf8', signal: this.aborter.signal, windowsHide: true }, (err, stdout, stderr) => {
         // Over the buffer cap the child is killed; model-facing output keeps what arrived, validation reads fail.
         if (truncate && err && 'code' in err && err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') done(stdout + TRUNCATED);
         else if (err && !(name === 'rg' && 'code' in err && err.code === 1)) fail(new Error(stderr.trim().slice(0, 2_000) || `read command failed (${err.message.slice(0, 200)})`));
@@ -363,13 +417,75 @@ export class CodexReadBroker {
     });
   }
 
+  private githubRemotes(): Promise<string> {
+    const env = process.platform === 'win32' ? { ...this.env, LC_ALL: 'C' } : this.env;
+    return this.execute(['git', 'remote', '-v'], false, env);
+  }
+
+  private windowsGithubEnv(argv: readonly string[], remotes?: string): NodeJS.ProcessEnv {
+    // gh may launch Git to discover a repository. Bound that discovery to the empty process cwd.
+    const env = { ...this.env, GIT_CEILING_DIRECTORIES: dirname(this.windowsProcessCwd()) };
+    if (!remotes) return env;
+    const hosts = new Set(['github.com', (this.env.GH_HOST ?? 'github.com').toLowerCase()]);
+    const repositories = new Set<string>();
+    for (const line of remotes.trim().split('\n')) {
+      const match = /^\S+\s+(\S+)\s+\((fetch|push)\)\s*$/.exec(line);
+      const remote = match && parseRemote(match[1]!);
+      if (!match || !remote || !hosts.has(remote.host) || ![remote.owner, remote.repo].every(part => /^[A-Za-z0-9_.-]+$/.test(part))) {
+        throw new Error('GitHub repository host or remote is not granted');
+      }
+      if (match[2] === 'fetch') repositories.add(`${remote.host}/${remote.owner}/${remote.repo}`.toLowerCase());
+    }
+    if (repositories.size !== 1) throw new Error('GitHub reads with ambiguous remotes need an explicit --repo');
+    if (argv[1] === 'pr' && ['view', 'diff', 'checks'].includes(argv[2]!)
+      && !codexGithubOperands(argv, this.policy.shell !== undefined).some(Boolean)) {
+      throw new Error(`gh pr ${argv[2]} in the isolated Windows working directory needs an explicit selector: specify a PR number or branch`);
+    }
+    return { ...env, GH_REPO: [...repositories][0]! };
+  }
+
+  private async managerPipeline(pipeline: string[][], stdin: string | undefined) {
+    const shell = this.policy.shell!;
+    const options = { signal: this.aborter.signal, timeoutMs: this.options.shellTimeoutMs };
+    if (process.platform !== 'win32') return runPipeline(pipeline, stdin, { ...options, cwd: await this.cwd, env: shell.env });
+
+    const cwd = this.windowsProcessCwd();
+    const roots = await this.allowedRoots;
+    const managerEnv = Object.fromEntries(['CEZ_API_URL', 'CEZ_HOME', 'CEZ_MANAGER_ID', 'CEZ_MANAGER_TURN'].map(key => [key, shell.env[key]]));
+    managerEnv.CEZ_HOME ||= cezarHomeDir();
+    const entry = shell.env.CEZ_BIN;
+    const [program, group, verb, ...operands] = pipeline[0]!;
+    let env = this.env;
+    if (program === 'cez-manager') {
+      if (!entry || !isWindowsLocalPath(entry) || !managerEnv.CEZ_MANAGER_ID) throw new Error('the local cez-manager entrypoint is unavailable');
+      // Development entrypoints need a loader resolved from cezar, since the child cwd has no node_modules.
+      const flags = /\.[cm]?ts$/i.test(entry) ? ['--import', import.meta.resolve('tsx')] : [];
+      pipeline = [[process.execPath, ...flags, entry, 'manager', ...pipeline[0]!.slice(1)], ...pipeline.slice(1)];
+    } else if (program === 'gh') {
+      const explicit = operands.some(arg => /^(?:--repo(?:=|$)|-R$|https:\/\/github\.com\/)/i.test(arg))
+        || (group === 'repo' && verb === 'view' && /^[\w.-]+\/[\w.-]+$/.test(operands[0] ?? ''));
+      // Managers normally run outside a Git repository. Explicit and repo-independent reads still work there.
+      const remotes = group === 'search' || explicit ? undefined : await this.githubRemotes().catch(error => {
+        if (error instanceof WindowsGitCwdError) throw error;
+        return undefined;
+      });
+      env = this.windowsGithubEnv(pipeline[0]!, remotes?.trim());
+    }
+    return runPipeline(pipeline, stdin, {
+      ...options,
+      cwd,
+      env: { ...env, ...managerEnv },
+      resolve: bin => resolveWindowsExecutable(bin, this.env.PATH ?? '', roots),
+    });
+  }
+
   private pending = 0;
   async call(params: Record<string, unknown>): Promise<CodexReadResult> {
     if (this.pending >= 4) return result(false, 'cezar: at most four read operations may run at once');
     this.pending++;
     let timer: NodeJS.Timeout | undefined;
     // A manager command has its own timeout; this backstop only fires if that one fails.
-    const limit = this.limits.backstopMs ?? (this.policy.shell ? (this.limits.shellTimeoutMs ?? SHELL_TIMEOUT_MS) + 10_000 : 20_000);
+    const limit = this.options.backstopMs ?? (this.policy.shell ? (this.options.shellTimeoutMs ?? SHELL_TIMEOUT_MS) + 10_000 : 20_000);
     try {
       return await Promise.race([this.perform(params), new Promise<CodexReadResult>(done => {
         timer = setTimeout(() => { this.close(); done(result(false, 'cezar: read timed out; this broker is closed')); }, limit);
@@ -390,7 +506,8 @@ export class CodexReadBroker {
       if (!this.policy.tools.has(input.tool)) throw new Error(`${input.tool} is not granted`);
       switch (input.tool) {
         case 'Read': {
-          const file = await open(await this.allowedPath(input.path), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+          const file = process.platform === 'win32' ? await openWindowsRead(windowsReadInput(await this.cwd, input.path), await this.allowedRoots, OUTSIDE_ROOTS)
+            : await open(await this.allowedPath(input.path), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
           try {
             const stat = await file.stat();
             if (!stat.isFile() || stat.size > 2_000_000) throw new Error('Read requires a regular file of at most 2 MB');
@@ -418,11 +535,12 @@ export class CodexReadBroker {
             const offline = new Set(this.policy.shell.offlinePrograms ?? []);
             const online = plan.pipeline.find(([bin]) => !offline.has(bin!));
             if (!this.githubReadsAllowed && online) throw new Error(`network commands are disabled by CEZ_CODEX_NETWORK=0 (\`${online[0]}\` may reach the network)`);
-            const ran = await runPipeline(plan.pipeline, plan.stdin, { cwd: await this.cwd, env: this.policy.shell.env, signal: this.aborter.signal, ...(this.limits.shellTimeoutMs ? { timeoutMs: this.limits.shellTimeoutMs } : {}) });
+            const ran = await this.managerPipeline(plan.pipeline, plan.stdin);
             return result(ran.ok, ran.text);
           }
           const argv = codexBashArgv(input.command, this.policy);
           if (!argv) throw new Error('command is outside this step’s approved read-only Bash grant');
+          let env = this.env;
           if (argv[0] === 'gh') {
             if (!this.githubReadsAllowed) throw new Error('GitHub reads are disabled by CEZ_CODEX_NETWORK=0');
             const hosts = new Set(['github.com', (this.env.GH_HOST ?? 'github.com').toLowerCase()]);
@@ -449,7 +567,7 @@ export class CodexReadBroker {
             }
             if (!explicit) {
               // gh can infer an enterprise host from ANY resolved Git remote, including URL rewrites.
-              const remotes = await this.execute(['git', 'remote', '-v'], false);
+              const remotes = await this.githubRemotes();
               const urls = remotes.trim().split('\n').filter(Boolean).map(line => line.split(/\s+/)[1]!);
               if (!urls.length) throw new Error('GitHub reads need an explicit --repo or a configured GitHub remote');
               for (const remote of urls) {
@@ -457,9 +575,12 @@ export class CodexReadBroker {
                 if (scp) repository(`${scp[1]}/${scp[2]}`);
                 else repository(remote);
               }
+              if (process.platform === 'win32') env = this.windowsGithubEnv(argv, remotes);
+            } else if (process.platform === 'win32') {
+              env = this.windowsGithubEnv(argv);
             }
           }
-          return result(true, await this.execute(argv));
+          return result(true, await this.execute(argv, true, env));
         }
       }
     } catch (err) {

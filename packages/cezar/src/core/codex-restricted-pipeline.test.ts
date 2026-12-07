@@ -1,9 +1,9 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter, getEventListeners } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { accessSync, chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, join, win32 } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { BrokeredShell } from './agent-runner.ts';
 import { compileCodexRestrictedPolicy } from './codex-restricted-policy.ts';
@@ -12,7 +12,7 @@ import { managerShellPlan } from '../managers/bash-policy.ts';
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
-  return { ...actual, statSync: vi.fn(actual.statSync), accessSync: vi.fn(actual.accessSync) };
+  return { ...actual, statSync: vi.fn(actual.statSync) };
 });
 
 const node = process.execPath;
@@ -369,7 +369,7 @@ describe('stage kill plans', () => {
     const { child, kill } = fakeChild();
     const { killer, spawn: start } = fakeTaskkill();
     killStage(child, { platform: 'win32', spawn: start });
-    expect(start).toHaveBeenCalledWith(taskkillPath(), ['/pid', '4242', '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 5_000 });
+    expect(start).toHaveBeenCalledWith(taskkillPath(), ['/pid', '4242', '/T', '/F'], { cwd: win32.dirname(taskkillPath()), stdio: 'ignore', windowsHide: true, timeout: 5_000 });
     expect(kill).not.toHaveBeenCalled();
     killer.emit('exit', 0);
     expect(kill).toHaveBeenCalledTimes(1);
@@ -394,7 +394,7 @@ describe('stage kill plans', () => {
       const { child, kill } = fakeChild();
       const { spawn: start } = fakeTaskkill();
       killStage(child, { platform: 'win32', spawn: start });
-      expect(start).toHaveBeenCalledWith(taskkillPath(), ['/pid', '4242', '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 5_000 });
+      expect(start).toHaveBeenCalledWith(taskkillPath(), ['/pid', '4242', '/T', '/F'], { cwd: win32.dirname(taskkillPath()), stdio: 'ignore', windowsHide: true, timeout: 5_000 });
       vi.advanceTimersByTime(4_999);
       expect(kill).not.toHaveBeenCalled();
       vi.advanceTimersByTime(1);
@@ -429,7 +429,7 @@ describe('stage kill plans', () => {
     const sync = vi.fn(() => { order.push('taskkill'); return {}; }) as unknown as typeof import('node:child_process').spawnSync;
     killStage(child, { platform: 'win32', sync: true, spawnSync: sync });
     expect(order).toEqual(['taskkill', 'kill']);
-    expect(sync).toHaveBeenCalledWith(taskkillPath(), ['/pid', '4242', '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 5_000 });
+    expect(sync).toHaveBeenCalledWith(taskkillPath(), ['/pid', '4242', '/T', '/F'], { cwd: win32.dirname(taskkillPath()), stdio: 'ignore', windowsHide: true, timeout: 5_000 });
   });
 
   it('on Windows kills the stage synchronously at server exit even with taskkill pending', () => {
@@ -474,7 +474,7 @@ describe('stage kill plans', () => {
 });
 
 describe('resolveProgram', () => {
-  it('finds a program on an absolute PATH entry and skips relative ones', () => {
+  it.skipIf(process.platform === 'win32')('finds a program on an absolute PATH entry and skips relative ones', () => {
     const dir = tempDir();
     const bin = join(dir, 'cez-tool');
     writeFileSync(bin, '#!/bin/sh\n', { mode: 0o755 });
@@ -490,31 +490,62 @@ describe('resolveProgram', () => {
     expect(resolveProgram('plain', { PATH: dir }, 'linux')).toBeUndefined();
     expect(resolveProgram('rg', { PATH: 'tools;.' }, 'win32')).toBeUndefined();
   });
-  const windowsDir = 'C:\\Program Files\\cezar';
-  const windowsBin = `${windowsDir}\\cez-manager`;
-  it.each([
-    { scenario: 'prefers PATHEXT to an extensionless shim', path: windowsDir, extensions: ['', '.EXE', '.CMD'] },
-    { scenario: 'accepts quoted absolute PATH entries', path: `"tools";"${windowsDir}"`, extensions: ['.CMD'] },
-  ])('on Windows $scenario', ({ path, extensions }) => {
-    const file = statSync(node);
-    const candidates = extensions.map((extension) => windowsBin + extension);
-    const stat = vi.mocked(statSync).mockImplementation((candidate) => {
-      if (typeof candidate === 'string' && candidates.includes(candidate)) return file;
-      throw new Error('file not found');
-    });
-    const access = vi.mocked(accessSync).mockImplementation(() => {});
-    try {
-      expect(resolveProgram('cez-manager', { PATH: path, PATHEXT: '.CMD;.EXE' }, 'win32')).toBe(`${windowsBin}.CMD`);
-    } finally {
-      stat.mockReset();
-      access.mockReset();
+  describe('Windows executable lookup', () => {
+    const dir = String.raw`C:\Program Files\cezar`;
+    const bin = win32.join(dir, 'cez-tool');
+    const canonicalExe = String.raw`C:\cezar\bin\cez-tool.EXE`;
+    const shims = { [bin]: bin, [`${bin}.CMD`]: `${bin}.CMD`, [`${bin}.BAT`]: `${bin}.BAT` };
+
+    function mockFiles(files: Record<string, string>) {
+      const regularFile = statSync(node);
+      const canonicalFiles = new Set(Object.values(files));
+      vi.mocked(statSync).mockImplementation((path) => {
+        if (typeof path === 'string' && canonicalFiles.has(path)) return regularFile;
+        throw new Error(`Missing fixture file: ${path}`);
+      });
+      return vi.spyOn(realpathSync, 'native').mockImplementation((path) => {
+        if (typeof path === 'string' && Object.hasOwn(files, path)) return files[path]!;
+        throw new Error(`Missing fixture path: ${path}`);
+      });
     }
+
+    afterEach(() => {
+      vi.mocked(statSync).mockReset();
+      vi.restoreAllMocks();
+    });
+
+    it.each([
+      { scenario: 'without PATHEXT', PATH: dir, PATHEXT: undefined },
+      { scenario: 'with .CMD ahead of .EXE in PATHEXT', PATH: dir, PATHEXT: '.CMD;.EXE;.BAT' },
+      { scenario: 'on a quoted absolute PATH even when PATHEXT omits .EXE', PATH: `"tools";"${dir}"`, PATHEXT: '.CMD;.BAT' },
+    ])('resolves the canonical .exe $scenario', ({ PATH, PATHEXT }) => {
+      const realpath = mockFiles({ ...shims, [`${bin}.exe`]: canonicalExe });
+
+      expect(resolveProgram('cez-tool', { PATH, PATHEXT }, 'win32')).toBe(canonicalExe);
+      expect(realpath.mock.calls).toEqual([[`${bin}.exe`]]);
+    });
+
+    it('refuses bare and explicit command shims when the .exe is absent', () => {
+      const realpath = mockFiles(shims);
+      const env = { PATH: dir, PATHEXT: '.CMD;.BAT;.EXE' };
+
+      expect(resolveProgram('cez-tool', env, 'win32')).toBeUndefined();
+      expect(resolveProgram(`${bin}.CMD`, env, 'win32')).toBeUndefined();
+      expect(resolveProgram(`${bin}.BAT`, env, 'win32')).toBeUndefined();
+      expect(realpath.mock.calls).toEqual([[`${bin}.exe`]]);
+    });
+
+    it('refuses an .exe path whose canonical target is a command shim', () => {
+      mockFiles({ [`${bin}.exe`]: `${bin}.CMD` });
+
+      expect(resolveProgram(`${bin}.exe`, { PATH: dir }, 'win32')).toBeUndefined();
+    });
   });
   it('lets the read broker run nothing it cannot find on PATH', async () => {
     const broker = new CodexReadBroker(compileCodexRestrictedPolicy({ allowedTools: ['Grep'] })!, { cwd: tempDir() }, { PATH: '' });
     try {
       const reply = await broker.call({ tool: 'cezar_read', arguments: { tool: 'Grep', pattern: 'x' } });
-      expect(reply.contentItems[0]!.text).toContain('`rg` was not found on PATH');
+      expect(reply.contentItems[0]!.text).toContain(process.platform === 'win32' ? '`rg` requires a native .exe' : '`rg` was not found on PATH');
     } finally {
       broker.close();
     }

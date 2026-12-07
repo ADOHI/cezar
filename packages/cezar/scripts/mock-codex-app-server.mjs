@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { parse } from 'smol-toml';
 const isolated = process.argv.includes('--strict-config');
 const isolatedConfig = () => isolated ? parse(readFileSync(join(process.env.CODEX_HOME, 'config.toml'), 'utf8')) : {};
+const platformOs = process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'macos' : 'linux';
 
 const args = process.argv.slice(2).join(' ');
 if (args === '--version') {
@@ -56,12 +57,16 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
   }
   if (msg.id === undefined || !msg.method) continue;
   if (msg.method === 'initialize') {
-    send({ id: msg.id, result: isolated ? { userAgent: 'cezar/0.169.0 (dry-run mock)', codexHome: process.env.CODEX_HOME, platformOs: process.platform === 'darwin' ? 'macos' : 'linux' } : { userAgent: 'mock-codex/0.0.0' } });
+    send({ id: msg.id, result: isolated ? { userAgent: 'cezar/0.169.0 (dry-run mock)', codexHome: process.env.CODEX_HOME, platformOs } : { userAgent: 'mock-codex/0.0.0' } });
   } else if (msg.method === 'config/read') {
     const config = isolatedConfig();
     send({ id: msg.id, result: { config: { apps: null, plugins: {}, mcp_servers: {}, hooks: null, ...config }, layers: [{ name: { type: 'user', file: join(process.env.CODEX_HOME, 'config.toml') }, config }] } });
   } else if (msg.method === 'configRequirements/read') {
     send({ id: msg.id, result: { requirements: null } });
+  } else if (msg.method === 'experimentalFeature/list' && isolated && platformOs === 'windows') {
+    // Windows checks the feature list even at the protocol floor. This mock has no other features.
+    const data = Object.entries(isolatedConfig().features).map(([name, enabled]) => ({ name, enabled, stage: 'stable' }));
+    send({ id: msg.id, result: { data, nextCursor: null } });
   } else if (msg.method === 'hooks/list') {
     send({ id: msg.id, result: { data: [{ hooks: [], errors: [], warnings: [] }] } });
   } else if (msg.method === 'mcpServerStatus/list') {
@@ -69,7 +74,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
   } else if (msg.method === 'model/list') {
     send({ id: msg.id, result: { data: MODELS, nextCursor: null } });
   } else if (msg.method === 'thread/start' || msg.method === 'thread/resume' || msg.method === 'thread/fork') {
-    send({ id: msg.id, result: { thread: { id: msg.method === 'thread/start' ? threadId : msg.params?.threadId ?? threadId }, ...(isolated ? { approvalPolicy: 'never', cwd: process.cwd(), sandbox: { type: 'readOnly', networkAccess: false } } : {}) } });
+    send({ id: msg.id, result: { thread: { id: msg.method === 'thread/start' ? threadId : msg.params?.threadId ?? threadId }, ...(isolated ? { approvalPolicy: 'never', cwd: msg.params?.cwd ?? process.cwd(), sandbox: { type: 'readOnly', networkAccess: false } } : {}) } });
   } else if (msg.method === 'turn/start') {
     const text = msg.params?.input?.map?.((part) => part.text ?? '').join('\n') ?? '';
     runTurn(msg.id, text);

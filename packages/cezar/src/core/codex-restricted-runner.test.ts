@@ -1,25 +1,53 @@
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CodexAppServerRunner } from './codex-app-server-runner.ts';
 import type { AgentRunSpec } from './agent-runner.ts';
 const bin = fileURLToPath(new URL('./__fixtures__/codex/mock-restricted-server.mjs', import.meta.url));
 const dirs: string[] = [];
 const METACHARACTERS = '$(touch FORBIDDEN); `touch FORBIDDEN` && touch FORBIDDEN || x > FORBIDDEN < /etc/passwd | sh & * ~ $HOME';
-afterEach(() => { for (const path of dirs.splice(0)) rmSync(path, { recursive: true, force: true }); });
+afterEach(() => {
+  vi.unstubAllEnvs();
+  for (const path of dirs.splice(0)) rmSync(path, { recursive: true, force: true });
+});
 function setup(mode = '') {
   const cwd = mkdtempSync(join(tmpdir(), 'cez-restricted-runner-')); dirs.push(cwd);
+  let mock = bin;
+  if (process.platform === 'win32') {
+    const state = mkdtempSync(join(homedir(), 'cez-restricted-runner-state-'));
+    dirs.push(state);
+    vi.stubEnv('CEZ_HOME', state);
+    // The RPC fixture logs to the test workspace. On Windows that workspace is separate from
+    // the app-server process cwd, so give the fixture its protocol cwd explicitly.
+    mock = join(state, 'mock-restricted-server.mjs');
+    writeFileSync(mock, readFileSync(bin, 'utf8')
+      .replace('const cwd = process.cwd();', `const cwd = ${JSON.stringify(cwd)};`)
+      .replace("'smol-toml'", JSON.stringify(import.meta.resolve('smol-toml'))));
+  }
   mkdirSync(join(cwd, 'native'));
   writeFileSync(join(cwd, 'mode'), mode);
   writeFileSync(join(cwd, 'a.txt'), 'allowed read');
   const spec: AgentRunSpec = { cwd, userPrompt: 'try every escape', allowedTools: ['Read', 'Bash'], bashAllowlist: ['gh pr diff'], env: { CODEX_HOME: join(cwd, 'native'), GH_CONFIG_DIR: join(cwd, 'fake-gh'), GH_TOKEN: '', GITHUB_TOKEN: '', GH_ENTERPRISE_TOKEN: '', GITHUB_ENTERPRISE_TOKEN: '', OPENAI_API_KEY: '', CODEX_API_KEY: '' } };
-  const runner = new CodexAppServerRunner({ bin, resumeLockRetryMs: [] });
+  const runner = new CodexAppServerRunner({ bin: mock, resumeLockRetryMs: [] });
   const requests = () => readFileSync(join(cwd, 'rpc.ndjson'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
   return { cwd, spec, runner, requests };
 }
-describe.skipIf(process.platform === 'win32')('isolated Codex execution boundary', () => {
+describe('isolated Codex execution boundary', () => {
+  it.runIf(process.platform === 'win32')('verifies the bundled Windows dry-run mock through the restricted preflight', async () => {
+    const f = setup();
+    vi.stubEnv('CEZ_DRY_RUN', '1');
+    vi.stubEnv('CEZ_CODEX_BIN', undefined);
+    const runner = new CodexAppServerRunner();
+    const result = await runner.run(f.spec);
+    expect(result.sessionId).toBe('th_mock_dry_run');
+    expect(result.text).toContain(f.spec.userPrompt);
+    const resumed = await runner.run({ ...f.spec, resume: true, sessionId: result.sessionId });
+    expect(resumed.sessionId).toBe(result.sessionId);
+    expect(resumed.text).toContain(f.spec.userPrompt);
+  });
+
   it.each(['new', 'resume', 'lock', 'newer', 'workspace'])('blocks native/foreign/disallowed tools and allows reads on %s', async path => {
     const f = setup(['lock', 'newer', 'workspace'].includes(path) ? path : '');
     const result = await f.runner.run({ ...f.spec, ...(path !== 'new' ? { resume: true, sessionId: 'restricted' } : {}) });
@@ -72,7 +100,7 @@ describe.skipIf(process.platform === 'win32')('isolated Codex execution boundary
     expect(f.requests().some((r: {method: string}) => r.method === 'turn/start')).toBe(false);
     expect(existsSync(join(f.cwd, 'FORBIDDEN'))).toBe(false);
   });
-  it('runs only what a brokered shell vets, as an argv pipeline with no shell (Codex managers)', async () => {
+  it.skipIf(process.platform === 'win32')('runs only what a brokered shell vets, as an argv pipeline with no shell (Codex managers)', async () => {
     const f = setup();
     const seen: string[] = [];
     // A stub `gh` first on PATH: the unit suite never reaches github.com or the host's gh login.
@@ -123,10 +151,10 @@ describe.skipIf(process.platform === 'win32')('isolated Codex execution boundary
     expect(lists).toHaveLength(2);
     expect(f.requests().find((r: {method: string}) => r.method === 'thread/start').params.config['features.future_native_tool']).toBe(false);
   });
-  it('lists the exact 0.169.0 build against the static list only', async () => {
+  it('uses the exact 0.169.0 static list only on POSIX', async () => {
     const f = setup();
     await f.runner.run(f.spec);
-    expect(f.requests().some((r: {method: string}) => r.method === 'experimentalFeature/list')).toBe(false);
+    expect(f.requests().some((r: {method: string}) => r.method === 'experimentalFeature/list')).toBe(process.platform === 'win32');
   });
   it('disables a native feature reported only on the second page of the list', async () => {
     const f = setup('newer-paged');

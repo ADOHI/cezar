@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { managerShellPlan } from '../managers/bash-policy.ts';
 import { compileCodexRestrictedPolicy, codexBashArgv, CODEX_READ_PREFIXES } from './codex-restricted-policy.ts';
 const policy = compileCodexRestrictedPolicy({ allowedTools: ['Read', 'Grep', 'Glob', 'Bash'], bashAllowlist: [...CODEX_READ_PREFIXES] })!;
 
@@ -12,6 +13,23 @@ describe('restricted Codex command approvals', () => {
   });
   it('rejects a custom shell, raw command, and unknown shape', () => {
     for (const command of ['/tmp/evil -c "git status"', {}, null, '/bin/sh -c "git status" extra']) expect(codexBashArgv(command, policy)).toBeUndefined();
+  });
+  it('keeps percent text in literal operands of approved Git commands', () => {
+    expect(codexBashArgv("git ls-files -- '%h%d %s %an%ae %C(auto)%h'", policy))
+      .toEqual(['git', 'ls-files', '--', '%h%d %s %an%ae %C(auto)%h']);
+    expect(codexBashArgv("git ls-files -- '%CEZ_GIT_ARGV_FIXTURE%'", policy))
+      .toEqual(['git', 'ls-files', '--', '%CEZ_GIT_ARGV_FIXTURE%']);
+    for (const command of [
+      '%CEZ_GIT_ARGV_FIXTURE% status',
+      'git %CEZ_GIT_ARGV_FIXTURE%',
+      "git ls-files -- '%h%d %s' > output",
+      "git log --pretty=format:'%h%d %s'",
+    ]) expect(codexBashArgv(command, policy), command).toBeUndefined();
+    expect(managerShellPlan("git log --pretty=format:'%h%d %s'")).toMatchObject({ ok: false });
+  });
+  it.skipIf(process.platform !== 'win32')('keeps Windows percent checks for GitHub and manager commands', () => {
+    expect(codexBashArgv("gh pr view '%h%d'", policy)).toBeUndefined();
+    expect(managerShellPlan("cez-manager status '%COMSPEC%'")).toMatchObject({ ok: false });
   });
   it('does not turn Read into a Bash, Grep or Glob grant', () => {
     const read = compileCodexRestrictedPolicy({ allowedTools: ['Read'] })!;
