@@ -99,7 +99,7 @@ describe('layoutChildTasks', () => {
     const placed = layoutChildTasks(childTasksByNode(parent, runs, graph), (id) => ({
       x: id === 'plan' ? 0 : 276, y: 0, width: 216,
     }))
-    const cards = placed.toSorted((a, b) => a.position.x - b.position.x)
+    const cards = placed.sort((a, b) => a.position.x - b.position.x)
     expect(cards.map(({ run, parentId }) => [run.id, parentId])).toEqual([
       ['a1', 'plan'], ['a2', 'plan'], ['b1', 'build'], ['b2', 'build'],
     ])
