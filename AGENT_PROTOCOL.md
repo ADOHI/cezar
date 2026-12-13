@@ -183,9 +183,10 @@ login methods and features forced off; its model-only `enterpriseManaged` layer 
 verifies thread sandbox/approval settings before the first model turn. A 0.169.0 prerelease is
 refused. The exact 0.169.0 build relies on the static list on macOS and Linux. Windows and all newer
 or `+build` versions also read every page of `experimentalFeature/list` and disable every enabled, non-`removed` feature for the thread (a newer
-Codex may add a native tool the static list does not know) and re-reads the thread's list; only
-`unified_exec`, which 0.170.0 keeps on and which has no shell or environment to run in, may stay
-on. Only flagged features can be disabled: a tool a future Codex adds without a feature flag is
+Codex may add a native tool the static list does not know) and re-read the thread's list. The only
+active flags allowed to stay on are `unified_exec` (it has no shell or environment to run in) and
+`daemon_updates` (a managed gate for the background daemon, outside the direct stdio app-server).
+Only flagged features can be disabled: a tool a future Codex adds without a feature flag is
 invisible to this check. Older versions, active system policy, unavailable controls and ambiguous legacy graph policies
 fail closed. Windows also refuses if it cannot verify local paths, isolated state and working directory ACLs, or the account's credential link.
 
