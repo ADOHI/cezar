@@ -505,7 +505,7 @@ export function buildClaudeArgs(
   // A prefix rule cannot say "gh api GET only"; the hook can, and its deny outranks the allow rules.
   const bashAllowed = allowed.some((rule) => rule === 'Bash' || rule.startsWith('Bash('));
   const hook = spec.bashHookCommand && bashAllowed
-    ? { hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: spec.bashHookCommand }] }] } }
+    ? { hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: spec.bashHookCommand, onFailure: 'block' }] }] } }
     : {};
   // For a command the user's Bash sandbox would cut off from the loopback cockpit. Claude honors
   // this key from `--settings` only for a plain command: every pipe stage must match, and a

@@ -1,4 +1,5 @@
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   isManagerBashAllowed,
@@ -341,26 +342,36 @@ describe('managerBashHookDecision', () => {
 
 describe('the hook entrypoint', () => {
   const command = managerBashHookCommand();
-  const run = (input: string) => spawnSync('/bin/sh', ['-c', command!], { input, encoding: 'utf8', timeout: 30_000 });
+  const shell = process.platform === 'win32'
+    ? process.env.CLAUDE_CODE_GIT_BASH_PATH || resolve(execFileSync('git', ['--exec-path'], { encoding: 'utf8', timeout: 5_000 }).trim(), '../../../bin/bash.exe')
+    : '/bin/sh';
+  const run = (input: string, env = process.env) => spawnSync(shell, ['-c', command], { input, encoding: 'utf8', timeout: 5_000, env });
 
-  it.skipIf(!command)('answers Claude\'s PreToolUse JSON', () => {
-    const allow = run(JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'gh api repos/o/r' } }));
-    expect(allow.status).toBe(0);
-    expect(JSON.parse(allow.stdout).hookSpecificOutput).toMatchObject({ hookEventName: 'PreToolUse', permissionDecision: 'allow' });
-    const deny = run(JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'gh pr merge 1' } }));
-    expect(JSON.parse(deny.stdout).hookSpecificOutput.permissionDecision).toBe('deny');
+  it.each([
+    ['gh api repos/o/r --jq .name', 'allow'],
+    ['gh pr list | head -n 3', 'allow'],
+    ['gh api -X POST repos/o/r', 'deny'],
+  ])('answers Claude\'s PreToolUse JSON for %s', (command, permissionDecision) => {
+    const result = run(JSON.stringify({ tool_name: 'Bash', tool_input: { command } }));
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout).hookSpecificOutput).toMatchObject({ hookEventName: 'PreToolUse', permissionDecision });
   });
 
-  it.skipIf(!command)('reads the user\'s patterns from its environment', () => {
+  it('reads the user\'s patterns from its environment', () => {
     const input = JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'gh label list' } });
     const env = { ...process.env, CEZ_MANAGER_BASH_ALLOW: JSON.stringify(['gh label list']) };
-    const allowed = spawnSync('/bin/sh', ['-c', command!], { input, encoding: 'utf8', timeout: 30_000, env });
+    const allowed = run(input, env);
     expect(JSON.parse(allowed.stdout).hookSpecificOutput.permissionDecision).toBe('allow');
     expect(JSON.parse(run(input).stdout).hookSpecificOutput.permissionDecision).toBe('deny');
   });
 
-  it.skipIf(!command)('blocks (exit 2) on input it cannot parse', () => {
+  it('blocks (exit 2) on input it cannot parse', () => {
     expect(run('not json').status).toBe(2);
+  });
+
+  it('blocks (exit 2) when Node fails to start the hook', () => {
+    const result = run('', { ...process.env, NODE_OPTIONS: '--invalid-manager-hook-option' });
+    expect(result.status, result.stderr).toBe(2);
   });
 });
 

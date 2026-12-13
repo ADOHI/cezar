@@ -4,7 +4,6 @@
  * enforces it through a PreToolUse hook (`bash-policy-hook.ts`); `MANAGER_BASH_ALLOWLIST` is the
  * prefix floor every fenced backend keeps when that hook cannot run, so it never names `gh api`.
  */
-import { existsSync } from 'node:fs';
 import { dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tokenizePlainShell as tokenizeManagerBash } from '../core/plain-shell.ts';
@@ -368,15 +367,16 @@ export function managerBashAllowFromEnv(value: string | undefined): string[] {
   }
 }
 
-/** The hook's shell command, or undefined where it cannot run (the prefix floor then decides). */
-export function managerBashHookCommand(): string | undefined {
-  if (process.platform === 'win32') return undefined;
+/** Claude runs Bash command hooks through Git Bash on Windows. */
+export function managerBashHookCommand(): string {
   const self = fileURLToPath(import.meta.url);
   const hook = join(dirname(self), `bash-policy-hook${extname(self)}`);
-  if (!existsSync(hook)) return undefined;
   // A dev cockpit runs under tsx: the hook needs the same loader flags, as the `cez-manager` shim does.
   const flags = process.execArgv.filter((arg) => !arg.startsWith('--inspect'));
-  return [process.execPath, ...flags, hook].map(shellQuote).join(' ');
+  const shellPath = (path: string) => process.platform === 'win32' ? path.replaceAll('\\', '/') : path;
+  const command = [shellPath(process.execPath), ...flags, shellPath(hook)].map(shellQuote).join(' ');
+  // Older Claude versions only block on exit 2, including when Node cannot start the hook.
+  return `${command} || exit 2`;
 }
 
 /** A Claude PreToolUse answer: allow what the policy allows, deny the rest. `cez-manager` that the

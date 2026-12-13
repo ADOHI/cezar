@@ -121,7 +121,7 @@ describe('buildClaudeArgs bashHookCommand', () => {
     const args = buildClaudeArgs({ ...spec, bashHookCommand: "'/usr/bin/node' '/x/hook.js'" });
     expect(args[args.indexOf('--allowedTools') + 1]).toBe('Read,Bash(gh pr view:*)');
     expect(JSON.parse(args[args.indexOf('--settings') + 1]!)).toEqual({
-      hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: "'/usr/bin/node' '/x/hook.js'" }] }] },
+      hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: "'/usr/bin/node' '/x/hook.js'", onFailure: 'block' }] }] },
     });
   });
 
@@ -135,7 +135,7 @@ describe('buildClaudeArgs bashHookCommand', () => {
     const args = buildClaudeArgs({ ...spec, bashHookCommand: 'h', sandboxExcludedCommands: ['cez-manager *'] });
     expect(args.filter((arg) => arg === '--settings')).toHaveLength(1);
     expect(JSON.parse(args[args.indexOf('--settings') + 1]!)).toEqual({
-      hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'h' }] }] },
+      hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'h', onFailure: 'block' }] }] },
       sandbox: { excludedCommands: ['cez-manager *'] },
     });
     const alone = buildClaudeArgs({ ...spec, sandboxExcludedCommands: ['cez-manager *'] });
