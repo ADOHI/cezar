@@ -86,11 +86,10 @@ export function isManagerBashAllowed(command: string, allowed: readonly string[]
   return OK;
 }
 
-/** `<command> <<'EOF'` + literal body + `EOF`: a quoted delimiter expands nothing, so the body is
- *  data. Anything after the closing line would be a second command and refuses. */
-function splitHeredoc(command: string): { head: string; body: string } | string | undefined {
-  const match = /^([^\n]*?)[ \t]*<<[ \t]*(['"])([A-Za-z_]\w{0,31})\2[ \t]*\n([\s\S]*)$/.exec(command);
-  if (!match) return undefined;
+/** A quoted delimiter makes the body data. Only the Claude legacy fallback checks an unquoted one. */
+function splitHeredoc(command: string, delimiterStyle: 'quoted' | 'unquoted' = 'quoted'): { head: string; body: string } | string | undefined {
+  const match = /^([^\n]*?)[ \t]*<<[ \t]*(['"]?)([A-Za-z_]\w{0,31})\2[ \t]*\n([\s\S]*)$/.exec(command);
+  if (!match || Boolean(match[2]) !== (delimiterStyle === 'quoted')) return undefined;
   const [, head, , delimiter, rest] = match;
   const lines = rest!.split('\n');
   const close = lines.indexOf(delimiter!);
@@ -373,19 +372,34 @@ export function managerBashHookCommand(): string {
   const hook = join(dirname(self), `bash-policy-hook${extname(self)}`);
   // A dev cockpit runs under tsx: the hook needs the same loader flags, as the `cez-manager` shim does.
   const flags = process.execArgv.filter((arg) => !arg.startsWith('--inspect'));
-  const shellPath = (path: string) => process.platform === 'win32' ? path.replaceAll('\\', '/') : path;
-  const command = [shellPath(process.execPath), ...flags, shellPath(hook)].map(shellQuote).join(' ');
-  // Older Claude versions only block on exit 2, including when Node cannot start the hook.
-  return `${command} || exit 2`;
+  return buildManagerBashHookCommand(process.execPath, flags, hook, process.platform);
 }
 
-/** A Claude PreToolUse answer: allow what the policy allows, deny the rest. `cez-manager` that the
- *  tokenizer cannot read (a heredoc for `--stdin`) gets no answer, so Claude's own prefix rule and
- *  compound-command check decide it, as before this policy existed. */
+export function buildManagerBashHookCommand(execPath: string, flags: readonly string[], hookPath: string, platform: NodeJS.Platform): string {
+  const shellPath = (path: string) => platform === 'win32' ? path.replaceAll('\\', '/') : path;
+  const command = [shellPath(execPath), ...flags, shellPath(hookPath)].map(shellQuote).join(' ');
+  // The `||` fallback fails closed with `exit 2` even if Node cannot load the hook.
+  // Claude includes its stderr in the blocked tool result.
+  return `${command} || { printf '%s\\n' 'cezar manager Bash hook failed. Bash command blocked.' >&2; exit 2; }`;
+}
+
+/** Defer legacy `--stdin <<EOF` calls to Claude only after checking the head and literal body. */
+function isLegacyStdinHeredoc(command: string): boolean {
+  const trimmed = command.trim();
+  if (trimmed.length > MAX_COMMAND) return false;
+  const heredoc = splitHeredoc(trimmed, 'unquoted');
+  if (!heredoc || typeof heredoc === 'string' || /[$`\\]/.test(heredoc.body)) return false;
+  const segments = tokenizeManagerBash(heredoc.head);
+  if (typeof segments === 'string' || segments.length !== 1) return false;
+  const [argv] = segments;
+  return argv?.[0] === 'cez-manager' && argv.at(-1) === '--stdin';
+}
+
+/** A Claude PreToolUse answer: allow what the policy allows and deny the rest except the legacy heredoc. */
 export function managerBashHookDecision(command: unknown, allowed: readonly string[] = []): { decision: 'allow' | 'deny'; reason: string } | undefined {
   if (typeof command !== 'string') return { decision: 'deny', reason: 'no command' };
   const verdict = isManagerBashAllowed(command, allowed);
   if (verdict.ok) return { decision: 'allow', reason: 'read-only manager command' };
-  if (/^\s*cez-manager(\s|$)/.test(command)) return undefined;
+  if (isLegacyStdinHeredoc(command)) return undefined;
   return { decision: 'deny', reason: `cezar manager policy: ${verdict.reason}` };
 }

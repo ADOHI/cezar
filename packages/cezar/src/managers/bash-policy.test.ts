@@ -1,7 +1,11 @@
-import { execFileSync, spawnSync } from 'node:child_process';
-import { resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { resolveBash } from '../core/bash-path.ts';
 import {
+  buildManagerBashHookCommand,
   isManagerBashAllowed,
   MANAGER_BASH_ALLOWLIST,
   MANAGER_BASH_DENIED,
@@ -333,32 +337,100 @@ describe('managerBashHookDecision', () => {
     expect(managerBashHookDecision('gh label list', ['gh label list'])?.decision).toBe('allow');
   });
 
-  it('leaves cez-manager it cannot read to Claude\'s own rules, which allowed it before', () => {
-    expect(managerBashHookDecision('cez-manager task say --project p r1 --stdin <<EOF\nhello $USER\nEOF')).toBeUndefined();
-    expect(managerBashHookDecision('cez-manager tasks | sh')).toBeUndefined();
-    expect(managerBashHookDecision('cez-managerx; rm -rf ~')?.decision).toBe('deny');
+  it('defers a legacy literal stdin heredoc to Claude\'s own rules', () => {
+    expect(managerBashHookDecision('cez-manager task say --project p r1 --stdin <<EOF\nhello world\nEOF')).toBeUndefined();
+    expect(managerBashHookDecision("cez-manager task say --project p r1 --stdin <<'EOF'\nhello $USER\nEOF")?.decision).toBe('allow');
+  });
+
+  it.each([
+    'cez-manager tasks | sh',
+    'cez-managerx; echo done',
+    'cez-manager tasks <<EOF\nhello world\nEOF',
+    'cez-manager tasks --stdin <<EOF\nhello $USER\nEOF',
+    'cez-manager tasks --stdin <<EOF\nhello world',
+    'cez-manager tasks --stdin <<EOF\nhello world\nEOF\necho done',
+    'cez-manager tasks | sh --stdin <<EOF\nhello world\nEOF',
+  ])('denies commands outside the heredoc fallback: %j', (command) => {
+    expect(managerBashHookDecision(command)?.decision).toBe('deny');
   });
 });
 
-describe('the hook entrypoint', () => {
-  const command = managerBashHookCommand();
-  const shell = process.platform === 'win32'
-    ? process.env.CLAUDE_CODE_GIT_BASH_PATH || resolve(execFileSync('git', ['--exec-path'], { encoding: 'utf8', timeout: 5_000 }).trim(), '../../../bin/bash.exe')
-    : '/bin/sh';
-  const run = (input: string, env = process.env) => spawnSync(shell, ['-c', command], { input, encoding: 'utf8', timeout: 5_000, env });
+describe('buildManagerBashHookCommand', () => {
+  const node = String.raw`C:\Program Files\nodejs\node.exe`;
+
+  it.each([
+    [String.raw`C:\cezar\bash-policy-hook.js`, "'C:/cezar/bash-policy-hook.js'"],
+    [String.raw`C:\Users\Alex Kim\cezar\bash-policy-hook.js`, "'C:/Users/Alex Kim/cezar/bash-policy-hook.js'"],
+    [String.raw`C:\Users\O'Brien\cezar\bash-policy-hook.js`, String.raw`'C:/Users/O'\''Brien/cezar/bash-policy-hook.js'`],
+  ])('quotes node.exe and the hook path %s for Git Bash', (hook, quotedHook) => {
+    expect(buildManagerBashHookCommand(node, [], hook, 'win32')).toContain(`'C:/Program Files/nodejs/node.exe' ${quotedHook} || `);
+  });
+
+  it('quotes each tsx loader argument separately', () => {
+    const preflight = String.raw`C:\Users\Alex Kim\cezar\node_modules\tsx\preflight.cjs`;
+    const loader = 'file:///C:/Users/Alex%20Kim/cezar/node_modules/tsx/loader.mjs';
+    const command = buildManagerBashHookCommand(node, ['--require', preflight, '--import', loader], 'C:\\repo\\bash-policy-hook.ts', 'win32');
+    expect(command).toContain(`'--require' '${preflight}' '--import' '${loader}' 'C:/repo/bash-policy-hook.ts' || `);
+  });
+});
+
+function findHookTestShell(): string | undefined {
+  try {
+    const shell = process.platform === 'win32' ? process.env.CLAUDE_CODE_GIT_BASH_PATH || resolveBash() : '/bin/sh';
+    if (spawnSync(shell, ['-c', 'exit 0'], { timeout: 5_000, windowsHide: true }).status === 0) return shell;
+  } catch {
+    // The process tests need a working shell. The command construction tests can still run.
+  }
+  return undefined;
+}
+
+const hookTestShell = findHookTestShell();
+const requiredShell = process.platform === 'win32' ? 'Git Bash (CLAUDE_CODE_GIT_BASH_PATH)' : '/bin/sh';
+const hookTestTitle = hookTestShell ? 'the hook entrypoint' : `the hook entrypoint (requires ${requiredShell})`;
+if (!hookTestShell) process.stderr.write(`Skipping manager Bash hook process tests because ${requiredShell} could not be started.\n`);
+
+describe.skipIf(!hookTestShell)(hookTestTitle, { timeout: 30_000 }, () => {
+  const hookCommand = managerBashHookCommand();
+  const run = (input: string, env = process.env, command = hookCommand) =>
+    spawnSync(hookTestShell!, ['-c', command], { input, encoding: 'utf8', timeout: 25_000, windowsHide: true, env });
+  const hookInput = (command: string) => JSON.stringify({ tool_name: 'Bash', tool_input: { command } });
 
   it.each([
     ['gh api repos/o/r --jq .name', 'allow'],
     ['gh pr list | head -n 3', 'allow'],
-    ['gh api -X POST repos/o/r', 'deny'],
   ])('answers Claude\'s PreToolUse JSON for %s', (command, permissionDecision) => {
-    const result = run(JSON.stringify({ tool_name: 'Bash', tool_input: { command } }));
+    const result = run(hookInput(command));
     expect(result.status, result.stderr).toBe(0);
     expect(JSON.parse(result.stdout).hookSpecificOutput).toMatchObject({ hookEventName: 'PreToolUse', permissionDecision });
   });
 
+  it.each([
+    ['-X POST', 'gh api -X POST repos/o/r'],
+    ['--method=POST', 'gh api repos/o/r --method=POST'],
+    ['-f', 'gh api repos/o/r -f name=value'],
+    ['-F', 'gh api repos/o/r -F name=value'],
+    ['--input', 'gh api repos/o/r --input body.json'],
+    ['| sh', 'gh pr list | sh'],
+    ['| tee', 'gh pr list | tee out.txt'],
+    ['| curl', 'gh pr list | curl'],
+    ['redirect', 'gh pr list > out.txt'],
+    ['dollar substitution', 'gh pr view $(echo 1)'],
+    ['backticks', 'gh pr view `echo 1`'],
+    ['semicolon', 'gh pr list; echo done'],
+    ['&&', 'gh pr list && echo done'],
+    ['CRLF-separated commands', 'gh pr list\r\necho done'],
+    ['cez-manager background operator', 'cez-manager x & calc'],
+    ['cez-manager newline', 'cez-manager x\necho done'],
+    ['cez-manager CRLF', 'cez-manager x\r\necho done'],
+  ])('denies %s through the hook process', (_name, command) => {
+    const result = run(hookInput(command));
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).not.toBe('');
+    expect(JSON.parse(result.stdout).hookSpecificOutput).toMatchObject({ hookEventName: 'PreToolUse', permissionDecision: 'deny' });
+  });
+
   it('reads the user\'s patterns from its environment', () => {
-    const input = JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'gh label list' } });
+    const input = hookInput('gh label list');
     const env = { ...process.env, CEZ_MANAGER_BASH_ALLOW: JSON.stringify(['gh label list']) };
     const allowed = run(input, env);
     expect(JSON.parse(allowed.stdout).hookSpecificOutput.permissionDecision).toBe('allow');
@@ -372,6 +444,20 @@ describe('the hook entrypoint', () => {
   it('blocks (exit 2) when Node fails to start the hook', () => {
     const result = run('', { ...process.env, NODE_OPTIONS: '--invalid-manager-hook-option' });
     expect(result.status, result.stderr).toBe(2);
+    expect(result.stderr).toContain('cezar manager Bash hook failed. Bash command blocked.');
+  });
+
+  it('blocks (exit 2) and warns when the hook file is missing', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cezar missing hook '));
+    try {
+      const missing = buildManagerBashHookCommand(process.execPath, [], join(dir, 'bash-policy-hook.js'), process.platform);
+      const result = run(hookInput('gh pr list'), process.env, missing);
+      expect(result.status, result.stderr).toBe(2);
+      expect(result.stdout).toBe('');
+      expect(result.stderr).toContain('cezar manager Bash hook failed. Bash command blocked.');
+    } finally {
+      rmdirSync(dir);
+    }
   });
 });
 

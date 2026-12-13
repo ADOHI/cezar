@@ -503,6 +503,7 @@ export function buildClaudeArgs(
     args.push('--allowedTools', allowed.join(','));
   }
   // A prefix rule cannot say "gh api GET only"; the hook can, and its deny outranks the allow rules.
+  // Claude Code 2.1.295+ also blocks failures outside the hook command itself with onFailure.
   const bashAllowed = allowed.some((rule) => rule === 'Bash' || rule.startsWith('Bash('));
   const hook = spec.bashHookCommand && bashAllowed
     ? { hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: spec.bashHookCommand, onFailure: 'block' }] }] } }
