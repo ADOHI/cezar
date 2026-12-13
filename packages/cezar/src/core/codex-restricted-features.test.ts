@@ -6,9 +6,15 @@ const deferredClock = { name: 'defer_current_time_tool', stage: 'underDevelopmen
 const futureTool = { name: 'future_native_tool', stage: 'stable', enabled: true };
 
 describe('restricted Codex native features', () => {
-  it('accepts the requirements-only daemon update gate when it stays enabled', () => {
-    expect(codexFeaturesToDisable([daemonUpdates, deferredClock])).toEqual([]);
-    expect(() => verifyRestrictedCodexFeatures([daemonUpdates, deferredClock])).not.toThrow();
+  it.each([true, false])('accepts the requirements-only daemon update gate with enabled=%s', enabled => {
+    const features = [{ ...daemonUpdates, enabled }, deferredClock];
+    expect(codexFeaturesToDisable(features)).toEqual([]);
+    expect(() => verifyRestrictedCodexFeatures(features)).not.toThrow();
+  });
+
+  it.each(['daemon_updates_v2', 'Daemon_Updates', 'daemon_updates '])('refuses the enabled feature "%s"', name => {
+    expect(() => verifyRestrictedCodexFeatures([{ ...daemonUpdates, name }]))
+      .toThrow(`native Codex features stayed enabled (${name})`);
   });
 
   it('disables enabled tool flags and refuses a thread when an unknown one stays enabled', () => {

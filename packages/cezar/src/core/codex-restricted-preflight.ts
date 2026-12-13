@@ -53,8 +53,8 @@ export function parseCodexFeaturePage(value: unknown): { data: CodexFeature[]; n
 // A `removed` flag is kept only so old configs parse; it controls nothing and cannot be toggled.
 // `unified_exec` only picks the exec backend and stays on whatever we set (0.170.0); with
 // `shell_tool` off and `environments: []` on every turn it has no shell and nowhere to run.
-// `daemon_updates` governs updates of the separately managed background daemon. Codex 0.177
-// strips it from regular config, and the direct stdio app-server has no daemon update path.
+// https://github.com/openai/codex/blob/50c90d2e9294930c2a5ee77eb106498f1e2a096e/codex-rs/features/src/lib.rs#L414-L417
+// `daemon_updates` only gates background daemon updates. The restricted stdio task sets sandbox, filesystem and network policy independently.
 const TOLERATED = new Set(['unified_exec', 'daemon_updates']);
 const controllable = (feature: CodexFeature) => feature.stage !== 'removed' && !TOLERATED.has(feature.name);
 

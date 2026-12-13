@@ -15,7 +15,7 @@ let pending = 0;
 let queue = [];
 let turn;
 const newer = mode.startsWith('newer') || mode === 'build';
-const features = { future_native_tool: ['stable', true], shell_tool: ['stable', true], unified_exec: ['stable', true], fast_mode: ['stable', true], old_flag: ['removed', true], 'guardianv2.thread_context': ['removed', false] };
+const features = { future_native_tool: ['stable', true], shell_tool: ['stable', true], unified_exec: ['stable', true], daemon_updates: ['stable', true], fast_mode: ['stable', true], old_flag: ['removed', true], 'guardianv2.thread_context': ['removed', false] };
 const threadOff = new Set();
 function next() {
   const request = queue.shift();
@@ -36,8 +36,10 @@ for await (const line of createInterface({ input: process.stdin })) {
     case 'experimentalFeature/list': {
       // A newer Codex: a tool flag this isolation never heard of is on until the thread turns it off.
       const thread = msg.params?.threadId;
+      // Codex ignores thread overrides for the requirements-only daemon update gate.
       const data = Object.entries(features).map(([name, [stage, enabled]]) => ({ name, stage, enabled, defaultEnabled: enabled }))
-        .map(feature => thread && threadOff.has(feature.name) && !(mode === 'newer-stuck' && feature.name === 'future_native_tool') ? { ...feature, enabled: false } : feature);
+        .map(feature => thread && threadOff.has(feature.name) && feature.name !== 'daemon_updates'
+          && !(mode === 'newer-stuck' && feature.name === 'future_native_tool') ? { ...feature, enabled: false } : feature);
       // newer-paged: the unknown flag sits on page 2 only.
       const paged = mode === 'newer-paged' ? (msg.params?.cursor === 'page-2' ? { data: data.filter(f => f.name === 'future_native_tool'), nextCursor: null } : { data: data.filter(f => f.name !== 'future_native_tool'), nextCursor: 'page-2' }) : { data, nextCursor: null };
       send({ id: msg.id, result: mode === 'newer-garbled' ? { data: 'nope' } : paged }); break;
