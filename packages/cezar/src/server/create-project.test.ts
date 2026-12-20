@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, normalize } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../telemetry.ts', async (importOriginal) => {
@@ -58,6 +58,17 @@ describe('createProject', () => {
       ['git', 'commit', '--allow-empty', '-m', 'Initial commit'],
     ]);
     expect(calls.every((c) => c.cwd === join(root, 'fresh'))).toBe(true);
+  });
+
+  it.runIf(process.platform === 'win32')('creates a local project under a Windows drive-letter projectsDir', async () => {
+    const { run } = recordingRunner();
+    expect(root).toMatch(/^[A-Za-z]:\\/);
+    expect(await createProject({ name: 'fresh', projectsDir: root, onProgress: () => {}, run })).toEqual({
+      ok: true,
+      target: join(root, 'fresh'),
+      name: 'fresh',
+      kind: 'local',
+    });
   });
 
   it('GitHub: creates a PRIVATE repo, wires an HTTPS origin with the gh credential helper, then pushes (#968)', async () => {
@@ -340,7 +351,8 @@ describe('POST /api/v1/projects/create', () => {
       const dir = join(checkoutRoot, name);
       const config = (args: string[]) => execFileSync('git', ['-C', dir, 'config', '--local', ...args], { encoding: 'utf8' }).trim();
       // `--local` reads THIS repo's config: the fake clone is a real `git init`, not a bare `.git` folder.
-      expect(execFileSync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim()).toBe(dir);
+      const gitRoot = execFileSync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim();
+      expect(normalize(gitRoot)).toBe(dir);
       if (name === 'gh-empty') expect(config(['--get', 'remote.origin.url'])).toBe('https://github.com/acme/gh-empty.git');
       const helpers = execFileSync('git', ['-C', dir, 'config', '--local', '--get-all', 'credential.https://github.com.helper'], { encoding: 'utf8' });
       expect(helpers.split('\n').slice(0, -1)).toEqual(['', '!gh auth git-credential']);
