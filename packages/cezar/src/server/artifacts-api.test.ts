@@ -1,8 +1,12 @@
+import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import * as fs from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { getRequestListener } from '@hono/node-server';
 import type { Hono } from 'hono';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runArtifactsEventSchema, runArtifactsResponseSchema } from '@open-mercato/cezar-contract';
 import { MAX_ARTIFACT_BYTES } from '../runs/artifacts.ts';
 import { artifactsDir, RunStore } from '../runs/store.ts';
@@ -11,6 +15,52 @@ import { artifactCsp, artifactPickerOrigins, artifactPickerTag, artifactsBaseUrl
 import { artifactPickerScript } from './preview/picker-script.ts';
 import { apiRequest } from './loopback-request.testkit.ts';
 import { createApp } from './server.ts';
+
+vi.mock('node:fs/promises', { spy: true });
+const { open } = await vi.importActual<typeof fs>('node:fs/promises');
+
+function trackArtifactReads(path: string) {
+  const handles: fs.FileHandle[] = [];
+  const streams: ReturnType<fs.FileHandle['createReadStream']>[] = [];
+  const spy = vi.mocked(fs.open).mockImplementation(async (...args) => {
+    const handle = await open(...args);
+    if (args[0] === path) {
+      handles.push(handle);
+      const createReadStream = handle.createReadStream.bind(handle);
+      vi.spyOn(handle, 'createReadStream').mockImplementation((options) => {
+        const stream = createReadStream(options);
+        streams.push(stream);
+        return stream;
+      });
+    }
+    return handle;
+  });
+  return {
+    handles,
+    streams,
+    async cleanup() {
+      spy.mockReset();
+      for (const stream of streams) stream.destroy();
+      await Promise.all(handles.map((handle) => handle.close()));
+    },
+  };
+}
+
+async function listenForArtifacts(app: Hono, path: string) {
+  const server = createServer(getRequestListener(app.fetch));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('Expected a TCP server');
+  return {
+    server,
+    url: `http://127.0.0.1:${address.port}${path}`,
+    async close() {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
 
 /**
  * Run artifacts, served (spec `.ai/specs/2026-10-22-html-artifacts-and-impact.md` § Serving).
@@ -107,9 +157,10 @@ describe('GET /runs/:id/artifacts[/:name]', () => {
     else process.env.CEZ_ARTIFACTS_CDN = savedCdn;
   });
 
-  const get = (path: string) => apiRequest(app, `/api/v1/runs/${runId}/artifacts${path}`);
+  const artifactPath = () => `/api/v1/runs/${runId}/artifacts`;
+  const get = (path: string, init?: RequestInit) => apiRequest(app, `${artifactPath()}${path}`, init);
   // `app.request` resolves a bare path against http://localhost.
-  const ownBase = () => `http://localhost/api/v1/runs/${runId}/artifacts/`;
+  const ownBase = () => `http://localhost${artifactPath()}/`;
 
   it('lists and serves a file one folder down, by encoded name and by the relative URL a page uses', async () => {
     mkdirSync(join(dir, 'shots'));
@@ -123,6 +174,133 @@ describe('GET /runs/:id/artifacts[/:name]', () => {
       expect(res.headers.get('content-type'), path).toBe('image/png');
       expect(await res.text(), path).toBe('png');
     }
+  });
+
+  it.each([
+    ['clip.mp4', 'video/mp4'],
+    ['clip.WEBM', 'video/webm'],
+  ])('lists and serves %s as an inline video', async (name, mime) => {
+    writeFileSync(join(dir, name), '0123456789');
+    const list = runArtifactsResponseSchema.parse(await (await get('')).json());
+    expect(list.artifacts).toContainEqual(expect.objectContaining({ name, kind: 'video' }));
+    const res = await get(`/${name}`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toBe(mime);
+    expect(res.headers.get('content-disposition')).toBeNull();
+    expect(res.headers.get('accept-ranges')).toBe('bytes');
+    expect(res.headers.get('content-length')).toBe('10');
+    expect(await res.text()).toBe('0123456789');
+  });
+
+  it.each([
+    ['bytes=0-1', '0-1', '01'],
+    ['bytes=7-', '7-9', '789'],
+    ['bytes=-3', '7-9', '789'],
+    ['bytes=7-99999999999999999999', '7-9', '789'],
+    ['bytes=-99999999999999999999', '0-9', '0123456789'],
+  ])('streams the inclusive range %s', async (range, bounds, body) => {
+    writeFileSync(join(dir, 'clip.mp4'), '0123456789');
+    const res = await get('/clip.mp4', { headers: { range } });
+    expect(res.status).toBe(206);
+    expect(res.headers.get('content-type')).toBe('video/mp4');
+    expect(res.headers.get('accept-ranges')).toBe('bytes');
+    expect(res.headers.get('content-range')).toBe(`bytes ${bounds}/10`);
+    expect(res.headers.get('content-length')).toBe(String(body.length));
+    expect(await res.text()).toBe(body);
+  });
+
+  it.each(['bytes=10-', 'bytes=99999999999999999999-', 'bytes=5-2', 'bytes=-0', 'bytes=-', 'bytes=oops', 'bytes=0-1,4-5'])('rejects range %s', async (range) => {
+    writeFileSync(join(dir, 'clip.mp4'), '0123456789');
+    const res = await get('/clip.mp4', { headers: { range } });
+    expect(res.status).toBe(416);
+    expect(res.headers.get('content-range')).toBe('bytes */10');
+    expect(await res.text()).toBe('');
+  });
+
+  it('returns video metadata on HEAD without a body', async () => {
+    writeFileSync(join(dir, 'clip.mp4'), '0123456789');
+    const res = await get('/clip.mp4', { method: 'HEAD', headers: { range: 'bytes=0-1' } });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('accept-ranges')).toBe('bytes');
+    expect(res.headers.get('content-length')).toBe('10');
+    expect(await res.text()).toBe('');
+  });
+
+  it('closes a large non-video artifact handle without streaming on HEAD', async () => {
+    const path = join(dir, 'large.png');
+    writeFileSync(path, Buffer.alloc(1024 * 1024));
+    const reads = trackArtifactReads(path);
+    try {
+      const res = await get('/large.png', { method: 'HEAD' });
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-type')).toBe('image/png');
+      expect(res.headers.get('content-security-policy')).toContain('sandbox');
+      expect(await res.text()).toBe('');
+      expect(reads.handles.map((handle) => handle.fd)).toEqual([-1]);
+      expect(reads.streams).toHaveLength(0);
+    } finally {
+      await reads.cleanup();
+    }
+  });
+
+  it.each([undefined, 'bytes=0-16777215'])('aborts an HTTP transfer when a video is truncated (Range %s)', async (range) => {
+    const path = join(dir, 'clip.mp4');
+    writeFileSync(path, '0123456789');
+    truncateSync(path, 32 * 1024 * 1024);
+    const live = await listenForArtifacts(app, `${artifactPath()}/clip.mp4`);
+    const finished = new Promise<boolean>((resolve) => {
+      live.server.once('request', (_req, res) => res.once('close', () => resolve(res.writableFinished)));
+    });
+    try {
+      const res = await fetch(live.url, { headers: range ? { range } : {}, signal: AbortSignal.timeout(5000) });
+      expect(res.status).toBe(range ? 206 : 200);
+      expect(Number(res.headers.get('content-length'))).toBeGreaterThan(10);
+      truncateSync(path, range ? 10 : 32 * 1024 * 1024 - 1);
+      await expect(res.body!.pipeTo(new WritableStream())).rejects.toThrow(TypeError);
+      expect(await finished).toBe(false);
+    } finally {
+      await live.close();
+    }
+  }, 10_000);
+
+  it('closes the abandoned video handle when an HTTP client seeks and requests another range', async () => {
+    const path = join(dir, 'clip.mp4');
+    writeFileSync(path, '0123456789');
+    truncateSync(path, 32 * 1024 * 1024);
+    const reads = trackArtifactReads(path);
+    const live = await listenForArtifacts(app, `${artifactPath()}/clip.mp4`);
+    const controller = new AbortController();
+    try {
+      const first = await fetch(live.url, {
+        headers: { range: 'bytes=0-' },
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]),
+      });
+      expect(first.status).toBe(206);
+      expect(reads.handles).toHaveLength(1);
+      expect(reads.handles[0]!.fd).toBeGreaterThanOrEqual(0);
+      controller.abort();
+      const next = await fetch(live.url, { headers: { range: 'bytes=7-9' }, signal: AbortSignal.timeout(5000) });
+      expect(next.status).toBe(206);
+      expect(await next.text()).toBe('789');
+      await vi.waitFor(() => expect(reads.handles.map((handle) => handle.fd)).toEqual([-1, -1]));
+    } finally {
+      controller.abort();
+      await live.close();
+      await reads.cleanup();
+    }
+  }, 10_000);
+
+  it('serves a range of a nested video past the preview size cap', async () => {
+    mkdirSync(join(dir, 'clips'));
+    const big = join(dir, 'clips', 'huge.webm');
+    writeFileSync(big, '0123456789');
+    truncateSync(big, MAX_ARTIFACT_BYTES + 1);
+    const list = runArtifactsResponseSchema.parse(await (await get('')).json());
+    expect(list.artifacts).toContainEqual(expect.objectContaining({ name: 'clips/huge.webm', kind: 'video' }));
+    const res = await get('/clips/huge.webm', { headers: { range: 'bytes=2-4' } });
+    expect(res.status).toBe(206);
+    expect(res.headers.get('content-range')).toBe(`bytes 2-4/${MAX_ARTIFACT_BYTES + 1}`);
+    expect(await res.text()).toBe('234');
   });
 
   it("serves a page's images past the listing cap", async () => {

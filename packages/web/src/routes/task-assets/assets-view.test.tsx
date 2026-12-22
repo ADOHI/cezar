@@ -193,6 +193,25 @@ describe('AssetsView', () => {
     expect(download?.getAttribute('download')).toBe('data.bin')
   })
 
+  it.each(['clip.mp4', 'clip.webm'])('opens %s in a native inline player and keeps Download available', async (name) => {
+    listing = { artifacts: [DEMO, art(name, 'video', '2026-10-22T12:00:00.000Z')], truncated: false }
+    mount(`/tasks/r1/assets/${name}`)
+    const video = await waitFor(() => {
+      const found = document.querySelector<HTMLVideoElement>('video[data-slot="assets-video"]')
+      if (!found) throw new Error('no video')
+      return found
+    })
+    const url = `/api/v1/runs/r1/artifacts/${name}`
+    expect(video.getAttribute('src')).toBe(url)
+    expect(video.controls).toBe(true)
+    expect(video.playsInline).toBe(true)
+    expect(video.autoplay).toBe(false)
+    fireEvent.error(video)
+    const download = screen.getByRole('link', { name: 'Download' })
+    expect(download.getAttribute('href')).toBe(url)
+    expect(download.getAttribute('download')).toBe(name)
+  })
+
   it('reloads the frame when the open asset is rewritten (a new listing from SSE)', async () => {
     const { client } = mount()
     await waitFor(() => expect(frame()).not.toBeNull())

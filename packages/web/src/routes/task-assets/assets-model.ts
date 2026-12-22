@@ -30,6 +30,7 @@ export const KIND_LABELS: Record<RunArtifact['kind'], string> = {
   html: 'HTML',
   markdown: 'Markdown',
   image: 'Image',
+  video: 'Video',
   json: 'JSON',
   other: 'File',
 }

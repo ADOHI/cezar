@@ -464,6 +464,20 @@ function AssetBody({
           <img data-slot="assets-image" src={raw} alt={artifactLabel(artifact)} className="max-w-full rounded-sm" />
         </div>
       )
+    case 'video':
+      return (
+        <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-4">
+          <video
+            data-slot="assets-video"
+            src={raw}
+            aria-label={artifactLabel(artifact)}
+            controls
+            playsInline
+            preload="metadata"
+            className="max-h-full max-w-full rounded-sm"
+          />
+        </div>
+      )
     case 'markdown':
     case 'json':
       return <TextAsset runId={runId} artifact={artifact} />
