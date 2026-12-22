@@ -5552,6 +5552,10 @@ export function createAppParts(deps: ServerDeps) {
     if (!artifact || !file) return c.json({ error: 'artifact not found' }, 404);
     const headers = artifactHeaders(artifact, artifactsCdnEnabled(), artifactsBaseUrl(c.req.url));
     if (artifact.kind === 'video') return serveVideoArtifact(file, c.req.raw, headers);
+    if (c.req.method === 'HEAD') {
+      await file.close();
+      return c.body(null, 200, headers);
+    }
     const stream = file.stream();
     // `?picker=1`: the Assets view's element picker, appended to HTML only; headers unchanged.
     const origins = picker === '1' && artifact.kind === 'html' ? artifactPickerOrigins(c.req.url) : undefined;

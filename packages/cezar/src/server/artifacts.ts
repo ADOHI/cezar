@@ -194,9 +194,18 @@ export async function openArtifact(dir: string, name: string): Promise<OpenArtif
       close: () => file.close(),
       stream: (range) => {
         const stream = file.createReadStream(range);
-        return Readable.toWeb(stream, {
+        const body = Readable.toWeb(stream, {
           strategy: { highWaterMark: stream.readableHighWaterMark, size: (chunk: Uint8Array) => chunk.byteLength },
         }) as ReadableStream<Uint8Array>;
+        if (!range) return body;
+        const length = range.end - range.start + 1;
+        return body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+          flush() {
+            if (stream.bytesRead === length) return;
+            // The HTTP adapter must destroy a premature stream without appending error text to the video.
+            throw Object.assign(new Error('Artifact was truncated during transfer'), { code: 'ERR_STREAM_PREMATURE_CLOSE' });
+          },
+        }));
       },
     };
   } catch {
