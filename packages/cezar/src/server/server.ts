@@ -271,6 +271,7 @@ import {
   artifactsBaseUrl,
   artifactsFrame,
   openArtifact,
+  serveVideoArtifact,
   type ArtifactsBusPayload,
 } from './artifacts.ts';
 import { newestSubjectRun, parseSubjectQuery, resolveImpactSubject, subjectStale } from '../impact/launch.ts';
@@ -5547,12 +5548,15 @@ export function createAppParts(deps: ServerDeps) {
     const dir = v === undefined ? runDir : await existingVersionDir(runDir, Number(v));
     if (!dir) return c.json({ error: 'artifact not found' }, 404);
     const artifact = await findArtifact(dir, name);
-    const stream = artifact ? await openArtifact(dir, name) : null;
-    if (!artifact || !stream) return c.json({ error: 'artifact not found' }, 404);
+    const file = artifact ? await openArtifact(dir, name) : null;
+    if (!artifact || !file) return c.json({ error: 'artifact not found' }, 404);
+    const headers = artifactHeaders(artifact, artifactsCdnEnabled(), artifactsBaseUrl(c.req.url));
+    if (artifact.kind === 'video') return serveVideoArtifact(file, c.req.raw, headers);
+    const stream = file.stream();
     // `?picker=1`: the Assets view's element picker, appended to HTML only; headers unchanged.
     const origins = picker === '1' && artifact.kind === 'html' ? artifactPickerOrigins(c.req.url) : undefined;
     const body = origins ? appendToStream(stream, artifactPickerTag(origins)) : stream;
-    return c.body(body, 200, artifactHeaders(artifact, artifactsCdnEnabled(), artifactsBaseUrl(c.req.url)));
+    return c.body(body, 200, headers);
   };
 
   /** Archive one run (the single route's `archived: true` path, and bulk archive's). */

@@ -3,6 +3,7 @@ import { open, realpath, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import type { RunArtifact, RunArtifactsEvent, RunArtifactVersion } from '@open-mercato/cezar-contract';
+import { videoMimeType } from '../runs/artifacts.ts';
 import { imageMimeType } from './git-changes.ts';
 import { artifactPickerScript } from './preview/picker-script.ts';
 
@@ -132,6 +133,13 @@ export function artifactHeaders(artifact: RunArtifact, cdnEnabled: boolean, ownB
         'content-type': imageMimeType(artifact.name) ?? 'application/octet-stream',
         'content-security-policy': INERT_CSP,
       };
+    case 'video':
+      return {
+        ...common,
+        'content-type': videoMimeType(artifact.name) ?? 'application/octet-stream',
+        'content-security-policy': INERT_CSP,
+        'accept-ranges': 'bytes',
+      };
     default:
       return {
         ...common,
@@ -142,13 +150,35 @@ export function artifactHeaders(artifact: RunArtifact, cdnEnabled: boolean, ownB
   }
 }
 
+interface ByteRange {
+  start: number;
+  end: number;
+}
+
+/** The browser requests one inclusive range, with an optional end or a suffix length. */
+function parseByteRange(header: string, size: number): ByteRange | null {
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(header);
+  if (!match) return null;
+  const [, first, last] = match;
+  // Clamp long end positions and suffixes to the file. An oversized start fails the bounds check.
+  const start = first ? Number(first) : Math.max(0, size - Number(last));
+  const end = first && last ? Math.min(Number(last), size - 1) : size - 1;
+  return start <= end ? { start, end } : null;
+}
+
+interface OpenArtifact {
+  size: number;
+  close(): Promise<void>;
+  stream(range?: ByteRange): ReadableStream<Uint8Array>;
+}
+
 /**
  * Open a listed artifact for streaming. `O_NOFOLLOW` + an fstat on the opened handle close the
  * window between the membership scan and the read: a file swapped for a symlink is refused. For
  * a nested name `O_NOFOLLOW` guards only the last segment, so the opened file must also be the
  * one its real path names inside `dir` — a folder swapped for a symlink is refused too.
  */
-export async function openArtifact(dir: string, name: string): Promise<ReadableStream<Uint8Array> | null> {
+export async function openArtifact(dir: string, name: string): Promise<OpenArtifact | null> {
   let handle;
   try {
     const path = join(dir, name);
@@ -158,11 +188,49 @@ export async function openArtifact(dir: string, name: string): Promise<ReadableS
       await handle.close();
       return null;
     }
+    const file = handle;
+    return {
+      size: opened.size,
+      close: () => file.close(),
+      stream: (range) => {
+        const stream = file.createReadStream(range);
+        return Readable.toWeb(stream, {
+          strategy: { highWaterMark: stream.readableHighWaterMark, size: (chunk: Uint8Array) => chunk.byteLength },
+        }) as ReadableStream<Uint8Array>;
+      },
+    };
   } catch {
     await handle?.close().catch(() => undefined);
     return null;
   }
-  return Readable.toWeb(handle.createReadStream()) as ReadableStream<Uint8Array>;
+}
+
+export async function serveVideoArtifact(file: OpenArtifact, request: Request, headers: Record<string, string>): Promise<Response> {
+  const { size } = file;
+  // These mutable files have no validator that can match If-Range.
+  const range = request.method === 'GET' && !request.headers.has('if-range') ? request.headers.get('range') : null;
+  const unit = range?.match(/^([\w!#$%&'*+.^`|~-]+)=/)?.[1]?.toLowerCase();
+  if (range !== null && (unit === undefined || unit === 'bytes')) {
+    const bounds = parseByteRange(range, size);
+    if (!bounds) {
+      await file.close();
+      return new Response(null, { status: 416, headers: { ...headers, 'content-range': `bytes */${size}` } });
+    }
+    return new Response(file.stream(bounds), {
+      status: 206,
+      headers: {
+        ...headers,
+        'content-range': `bytes ${bounds.start}-${bounds.end}/${size}`,
+        'content-length': String(bounds.end - bounds.start + 1),
+      },
+    });
+  }
+  headers = { ...headers, 'content-length': String(size) };
+  if (request.method === 'HEAD' || size === 0) {
+    await file.close();
+    return new Response(null, { headers });
+  }
+  return new Response(file.stream({ start: 0, end: size - 1 }), { headers });
 }
 
 /**

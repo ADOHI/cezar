@@ -107,7 +107,7 @@ describe('GET /runs/:id/artifacts[/:name]', () => {
     else process.env.CEZ_ARTIFACTS_CDN = savedCdn;
   });
 
-  const get = (path: string) => apiRequest(app, `/api/v1/runs/${runId}/artifacts${path}`);
+  const get = (path: string, init?: RequestInit) => apiRequest(app, `/api/v1/runs/${runId}/artifacts${path}`, init);
   // `app.request` resolves a bare path against http://localhost.
   const ownBase = () => `http://localhost/api/v1/runs/${runId}/artifacts/`;
 
@@ -123,6 +123,69 @@ describe('GET /runs/:id/artifacts[/:name]', () => {
       expect(res.headers.get('content-type'), path).toBe('image/png');
       expect(await res.text(), path).toBe('png');
     }
+  });
+
+  it.each([
+    ['clip.mp4', 'video/mp4'],
+    ['clip.WEBM', 'video/webm'],
+  ])('lists and serves %s as an inline video', async (name, mime) => {
+    writeFileSync(join(dir, name), '0123456789');
+    const list = runArtifactsResponseSchema.parse(await (await get('')).json());
+    expect(list.artifacts).toContainEqual(expect.objectContaining({ name, kind: 'video' }));
+    const res = await get(`/${name}`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toBe(mime);
+    expect(res.headers.get('content-disposition')).toBeNull();
+    expect(res.headers.get('accept-ranges')).toBe('bytes');
+    expect(res.headers.get('content-length')).toBe('10');
+    expect(await res.text()).toBe('0123456789');
+  });
+
+  it.each([
+    ['bytes=0-1', '0-1', '01'],
+    ['bytes=7-', '7-9', '789'],
+    ['bytes=-3', '7-9', '789'],
+    ['bytes=7-99999999999999999999', '7-9', '789'],
+    ['bytes=-99999999999999999999', '0-9', '0123456789'],
+  ])('streams the inclusive range %s', async (range, bounds, body) => {
+    writeFileSync(join(dir, 'clip.mp4'), '0123456789');
+    const res = await get('/clip.mp4', { headers: { range } });
+    expect(res.status).toBe(206);
+    expect(res.headers.get('content-type')).toBe('video/mp4');
+    expect(res.headers.get('accept-ranges')).toBe('bytes');
+    expect(res.headers.get('content-range')).toBe(`bytes ${bounds}/10`);
+    expect(res.headers.get('content-length')).toBe(String(body.length));
+    expect(await res.text()).toBe(body);
+  });
+
+  it.each(['bytes=10-', 'bytes=99999999999999999999-', 'bytes=5-2', 'bytes=-0', 'bytes=-', 'bytes=oops', 'bytes=0-1,4-5'])('rejects range %s', async (range) => {
+    writeFileSync(join(dir, 'clip.mp4'), '0123456789');
+    const res = await get('/clip.mp4', { headers: { range } });
+    expect(res.status).toBe(416);
+    expect(res.headers.get('content-range')).toBe('bytes */10');
+    expect(await res.text()).toBe('');
+  });
+
+  it('returns video metadata on HEAD without a body', async () => {
+    writeFileSync(join(dir, 'clip.mp4'), '0123456789');
+    const res = await get('/clip.mp4', { method: 'HEAD', headers: { range: 'bytes=0-1' } });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('accept-ranges')).toBe('bytes');
+    expect(res.headers.get('content-length')).toBe('10');
+    expect(await res.text()).toBe('');
+  });
+
+  it('serves a range of a nested video past the preview size cap', async () => {
+    mkdirSync(join(dir, 'clips'));
+    const big = join(dir, 'clips', 'huge.webm');
+    writeFileSync(big, '0123456789');
+    truncateSync(big, MAX_ARTIFACT_BYTES + 1);
+    const list = runArtifactsResponseSchema.parse(await (await get('')).json());
+    expect(list.artifacts).toContainEqual(expect.objectContaining({ name: 'clips/huge.webm', kind: 'video' }));
+    const res = await get('/clips/huge.webm', { headers: { range: 'bytes=2-4' } });
+    expect(res.status).toBe(206);
+    expect(res.headers.get('content-range')).toBe(`bytes 2-4/${MAX_ARTIFACT_BYTES + 1}`);
+    expect(await res.text()).toBe('234');
   });
 
   it("serves a page's images past the listing cap", async () => {

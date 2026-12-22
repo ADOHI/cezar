@@ -84,7 +84,16 @@ export function artifactsPromptPart(dir: string, cdnEnabled = artifactsCdnEnable
   return `To show the user a page or report, write it as a single HTML (or .md/.png) file into \`${dir}\` (also $CEZ_ARTIFACTS_DIR); it appears live in the cockpit's Assets view. A page may show images saved beside it or one folder down by relative path (<img src="shots/a.png">). ${network}`;
 }
 
+export function videoMimeType(name: string): 'video/mp4' | 'video/webm' | undefined {
+  switch (extname(name).toLowerCase()) {
+    case '.mp4': return 'video/mp4';
+    case '.webm': return 'video/webm';
+  }
+}
+
 function kindOf(name: string, size: number): RunArtifactKind {
+  // The player streams videos from disk, including above the other previews' size cap.
+  if (videoMimeType(name)) return 'video';
   if (size > MAX_ARTIFACT_BYTES) return 'other';
   const ext = extname(name).toLowerCase();
   if (ext === '.html' || ext === '.htm') return 'html';

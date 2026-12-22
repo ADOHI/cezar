@@ -1,4 +1,4 @@
-import { FileCodeIcon, FileIcon, FileJsonIcon, FileTextIcon, ImageIcon } from 'lucide-react'
+import { FileCodeIcon, FileIcon, FileJsonIcon, FileTextIcon, ImageIcon, VideoIcon } from 'lucide-react'
 import type { ComponentType } from 'react'
 
 import type { RunArtifact } from '@open-mercato/cezar-api-client'
@@ -11,6 +11,7 @@ const KIND_ICONS: Record<RunArtifact['kind'], ComponentType<{ className?: string
   html: FileCodeIcon,
   markdown: FileTextIcon,
   image: ImageIcon,
+  video: VideoIcon,
   json: FileJsonIcon,
   other: FileIcon,
 }

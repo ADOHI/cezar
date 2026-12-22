@@ -5,7 +5,7 @@ import { z } from 'zod';
  * writes into `.ai/cezar/artifacts/<runId>/` for the user to see in the task's Assets view.
  */
 
-export const runArtifactKindSchema = z.enum(['html', 'markdown', 'image', 'json', 'other']);
+export const runArtifactKindSchema = z.enum(['html', 'markdown', 'image', 'video', 'json', 'other']);
 export type RunArtifactKind = z.infer<typeof runArtifactKindSchema>;
 
 export const runArtifactSchema = z.object({
