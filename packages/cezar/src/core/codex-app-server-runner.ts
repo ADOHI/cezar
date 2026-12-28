@@ -7,6 +7,7 @@ import { resolveWindowsCodexBinary } from './codex-restricted-windows.ts';
 import { codexFeaturesToDisable, parseCodexFeaturePage, verifyRestrictedCodexFeatures, verifyRestrictedCodexIdentity, verifyRestrictedCodexConfig, verifyRestrictedCodexRequirements, verifyRestrictedCodexServices, verifyRestrictedCodexThread, type CodexFeature } from './codex-restricted-preflight.ts';
 import { emitUsageWindows, normalizeCodexUsageWindows } from './usage-windows.ts';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { finished } from 'node:stream/promises';
 import type {
   AgentEvent,
   AgentRunResult,
@@ -59,9 +60,8 @@ export interface CodexRunnerOptions {
 
 /** ~16s: outlasts a previous session's own EOF→TERM→KILL teardown (12s) before forking. */
 const RESUME_LOCK_RETRY_MS: readonly number[] = [250, 500, 1_000, 2_000, 4_000, 4_000, 4_000];
-/** After a hard-stopped app-server exits, how long its stdout may stay open before we stop reading.
- *  A normal exit closes it well within this; only a pipe a descendant inherited outlives it (#1929). */
-const EXITED_STDOUT_GRACE_MS = 1_000;
+/** After app-server exit, let buffered output drain before releasing pipes held by descendants (#1929). */
+const EXITED_STDIO_GRACE_MS = 1_000;
 
 /**
  * `AgentRunner` over `codex app-server` — the same JSONL transport the VS Code
@@ -193,8 +193,8 @@ class CodexSession implements AgentSession {
   private eofTermTimer: NodeJS.Timeout | undefined;
   private eofKillTimer: NodeJS.Timeout | undefined;
   private hardKillTimer: NodeJS.Timeout | undefined;
-  private stdoutReleaseTimer: NodeJS.Timeout | undefined;
-  /** Set when a hard stop stopped reading stdout itself, so the read loop's end is teardown, not an error. */
+  private readonly rpcEnded = new Error('codex app-server exited');
+  /** Set when we release inherited stdout, so the expected stream error is ignored. */
   private stdoutReleased = false;
   private spawnFailed: Error | null = null;
   private timedOut = false;
@@ -243,16 +243,13 @@ class CodexSession implements AgentSession {
       if (this.hasExited()) resolve();
       else this.child.once('exit', () => resolve());
     });
-    this.child.once('exit', () => {
-      this.readBroker?.close();
-      this.stdinOpen = false;
-    });
     this.child.on('error', (err: NodeJS.ErrnoException) => {
       this.spawnFailed = codexSpawnError(err, bin);
     });
     const stderrChunks: string[] = [];
     this.child.stderr.setEncoding('utf8');
     this.child.stderr.on('data', (chunk: string) => stderrChunks.push(chunk));
+    const stderrDrained = finished(this.child.stderr, { writable: false, cleanup: true }).catch(() => undefined);
 
     // Optional inactivity kill switch (disabled for interactive sessions).
     const limitMs = spec.timeoutMs ?? timeoutMs;
@@ -269,6 +266,14 @@ class CodexSession implements AgentSession {
       }, KILL_GRACE_MS);
       killTimer.unref?.();
     });
+    let stdioReleaseTimer: NodeJS.Timeout | undefined;
+    this.child.once('exit', () => {
+      this.readBroker?.close();
+      this.stdinOpen = false;
+      deadline.clear();
+      stdioReleaseTimer = setTimeout(() => this.releaseStdio(), EXITED_STDIO_GRACE_MS);
+      stdioReleaseTimer.unref?.();
+    });
 
     // Handshake → thread → first turn. Kicked off concurrently with the read
     // loop below (which resolves the request() promises this awaits).
@@ -276,38 +281,40 @@ class CodexSession implements AgentSession {
 
     this.result = (async (): Promise<AgentRunResult> => {
       let sessionError: unknown;
-      try {
-        const readLoop = async () => {
-          for await (const line of readNdjson(this.child.stdout)) {
-            if (this.timedOut) break;
-            deadline.touch();
-            let msg: CodexAppServerMessage;
-            try {
-              msg = JSON.parse(line) as CodexAppServerMessage;
-            } catch {
-              continue; // not JSON-RPC — skip
-            }
-            if (msg.method === 'account/rateLimits/updated') {
-              emitUsageWindows(spec.onUsageWindows, normalizeCodexUsageWindows(msg.params));
-            }
-            // A sub-agent child thread's turn lifecycle must reach neither channel (#600):
-            // v1 would emit a bogus `turn-end`, and the v2 mapper — which carries no thread
-            // identity — would record the child turn as the parent's, clearing its turn-scoped
-            // plan/reasoning state and resetting the current turn id. Child ITEM events still
-            // flow, so nested sub-agent activity keeps rendering.
-            if (this.isForeignTurnLifecycle(msg)) continue;
-            // The thread RPC result supplies the model and identifies the main thread.
-            // Its notification can arrive first, so bootstrap alone publishes the session.
-            if (msg.method !== 'thread/started') this.emitUi((state) => mapCodexNotification(msg, state));
-            this.dispatch(msg);
+      const readLoop = async () => {
+        for await (const line of readNdjson(this.child.stdout)) {
+          if (this.timedOut) break;
+          deadline.touch();
+          let msg: CodexAppServerMessage;
+          try {
+            msg = JSON.parse(line) as CodexAppServerMessage;
+          } catch {
+            continue; // not JSON-RPC — skip
           }
-        };
-        // Start consuming stdout before awaiting bootstrap: JSON-RPC responses
-        // read here settle the initialize/thread/turn requests. Owning both
-        // promises makes every bootstrap rejection part of session.result.
-        await Promise.all([this.ready, readLoop()]);
+          if (msg.method === 'account/rateLimits/updated') {
+            emitUsageWindows(spec.onUsageWindows, normalizeCodexUsageWindows(msg.params));
+          }
+          // A sub-agent child thread's turn lifecycle must reach neither channel (#600):
+          // v1 would emit a bogus `turn-end`, and the v2 mapper — which carries no thread
+          // identity — would record the child turn as the parent's, clearing its turn-scoped
+          // plan/reasoning state and resetting the current turn id. Child ITEM events still
+          // flow, so nested sub-agent activity keeps rendering.
+          if (this.isForeignTurnLifecycle(msg)) continue;
+          // The thread RPC result supplies the model and identifies the main thread.
+          // Its notification can arrive first, so bootstrap alone publishes the session.
+          if (msg.method !== 'thread/started') this.emitUi((state) => mapCodexNotification(msg, state));
+          this.dispatch(msg);
+        }
+      };
+      // The final RPC replies flow through the reader. Once it stops, release
+      // any unanswered bootstrap request and refuse requests racing with EOF.
+      const stdoutDrained = readLoop().catch((err: unknown) => {
+        if (!this.stdoutReleased) throw err;
+      }).finally(() => this.rpc.close(this.rpcEnded));
+      try {
+        await Promise.all([this.ready, stdoutDrained]);
       } catch (err) {
-        if (!this.timedOut && !this.stdoutReleased) {
+        if (!this.timedOut) {
           sessionError = err;
           // Bootstrap failed before a usable turn exists. Closing stdin lets
           // app-server exit normally; end() also owns the TERM/KILL watchdog
@@ -317,20 +324,22 @@ class CodexSession implements AgentSession {
       } finally {
         this.readBroker?.close();
         deadline.clear();
-        if (killTimer) clearTimeout(killTimer);
         if (this.autoEndTimer) clearTimeout(this.autoEndTimer);
         this.stdinOpen = false;
       }
 
       const exitCode = await waitForCodexAppServerExit(this.child);
+      // Bootstrap may already have failed, but still drain the exited child's output.
+      if (this.hasExited()) await Promise.allSettled([stdoutDrained, stderrDrained]);
+      if (killTimer) clearTimeout(killTimer);
       if (this.eofTermTimer) clearTimeout(this.eofTermTimer);
-        if (this.eofKillTimer) clearTimeout(this.eofKillTimer);
-        if (this.hardKillTimer) clearTimeout(this.hardKillTimer);
-        if (this.stdoutReleaseTimer) clearTimeout(this.stdoutReleaseTimer);
-      this.rpc.rejectPending();
+      if (this.eofKillTimer) clearTimeout(this.eofKillTimer);
+      if (this.hardKillTimer) clearTimeout(this.hardKillTimer);
+      if (stdioReleaseTimer) clearTimeout(stdioReleaseTimer);
+      this.rpc.close(this.rpcEnded);
 
       if (this.spawnFailed) throw this.spawnFailed;
-      if (sessionError) throw sessionError;
+      if (sessionError && sessionError !== this.rpcEnded) throw sessionError;
 
       // Timeout/interrupt can end the read loop mid-item — recover buffered prose.
       this.textCoalescer.flush();
@@ -375,6 +384,7 @@ class CodexSession implements AgentSession {
         this.emit({ type: 'error', message });
         throw new Error(message);
       }
+      if (sessionError && !this.terminatedByCezar) throw sessionError;
 
       this.emit({ type: 'done' });
       return base;
@@ -493,11 +503,6 @@ class CodexSession implements AgentSession {
 
   hardStop(): void {
     this.interrupt();
-    void this.processExited.then(() => {
-      if (this.stdoutReleaseTimer) return;
-      this.stdoutReleaseTimer = setTimeout(() => this.releaseStdout(), EXITED_STDOUT_GRACE_MS);
-      this.stdoutReleaseTimer.unref?.();
-    });
     if (this.hardKillTimer || this.hasExited()) return;
     this.hardKillTimer = setTimeout(() => {
       if (!this.hasExited()) {
@@ -508,14 +513,13 @@ class CodexSession implements AgentSession {
     this.hardKillTimer.unref?.();
   }
 
-  /** End the read loop on a stdout a surviving descendant still holds open (#1929). */
-  private releaseStdout(): void {
-    const stdout = this.child.stdout;
-    if (stdout.readableEnded || stdout.destroyed) return;
-    this.stdoutReleased = true;
-    stdout.destroy();
-    // No reply can arrive any more; a handshake still in flight must not keep `ready` pending.
-    this.rpc.rejectPending();
+  private releaseStdio(): void {
+    const { stdout, stderr } = this.child;
+    if (!stdout.readableEnded && !stdout.destroyed) {
+      this.stdoutReleased = true;
+      stdout.destroy();
+    }
+    if (!stderr.readableEnded && !stderr.destroyed) stderr.destroy();
   }
 
   // ---- protocol -----------------------------------------------------------
@@ -531,6 +535,7 @@ class CodexSession implements AgentSession {
       const startupMs = 15_000 + (this.spec.resume ? this.resumeLockRetryMs.reduce((sum, delay) => sum + delay, 0) : 0);
       try {
         model = await Promise.race([identity.then(value => this.bootstrapRestricted(value)).catch(err => {
+          if (err === this.rpcEnded) throw err;
           if (err instanceof CodexToolPolicyError) throw err;
           if (err instanceof Error && /no rollout found/i.test(err.message)) throw new Error(`no rollout found for thread id ${this.spec.sessionId ?? ''}`);
           throw new CodexToolPolicyError('isolated startup could not be verified; check the selected account and model provider');
@@ -549,7 +554,7 @@ class CodexSession implements AgentSession {
         model = threadModelOf(res);
       }
     }
-    if (!this.stdinOpen) throw new Error('codex: startup was interrupted');
+    if (!this.stdinOpen) throw this.hasExited() ? this.rpcEnded : new Error('codex: startup was interrupted');
     if (this.threadId) {
       this.emit({ type: 'session', sessionId: this.threadId });
       const threadId = this.threadId;
@@ -575,7 +580,7 @@ class CodexSession implements AgentSession {
     await absentServices();
     // Past the 0.169.0 baseline, a feature this isolation has never heard of may be a native tool.
     const unknownOn = baseline ? [] : codexFeaturesToDisable(await this.codexFeatures());
-    if (!this.stdinOpen) throw new Error('codex: isolated startup was interrupted');
+    if (!this.stdinOpen) throw this.hasExited() ? this.rpcEnded : new Error('codex: isolated startup was interrupted');
     const overrides = clean({ model: this.spec.model, cwd: this.spec.cwd, sandbox: 'read-only', approvalPolicy: 'never', config: {
       ...Object.fromEntries(unknownOn.map(key => [`features.${key}`, false])),
       ...Object.fromEntries(Object.entries(this.restrictedHome!.config.features as Record<string, boolean>).map(([key, value]) => [`features.${key}`, value])),
@@ -624,8 +629,8 @@ class CodexSession implements AgentSession {
         if (!isActiveWriterError(err) || !this.stdinOpen) throw err;
         const delay = this.resumeLockRetryMs[attempt];
         if (delay === undefined) break;
-        await new Promise((resolve) => setTimeout(resolve, delay).unref?.());
-        if (!this.stdinOpen) throw err;
+        await Promise.race([this.processExited, new Promise((resolve) => setTimeout(resolve, delay).unref?.())]);
+        if (!this.stdinOpen) throw this.hasExited() ? this.rpcEnded : err;
       }
     }
     const res = await this.rpc.request('thread/fork', { threadId, ...overrides });

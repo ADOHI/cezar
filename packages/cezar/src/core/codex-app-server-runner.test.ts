@@ -42,17 +42,97 @@ function paramsFor(requests: RpcRequest[], method: string): Record<string, unkno
   return request.params ?? {};
 }
 
-/** Only the escalation tests below swap the child out; every other test in this
- *  file keeps spawning the real mock app-server through the untouched `spawn`. */
-const spawnHook = vi.hoisted(() => ({ override: null as null | (() => unknown) }));
+/** The escalation tests substitute a child. The inherited-pipe tests observe a real spawn. */
+const spawnHook = vi.hoisted(() => ({
+  override: null as null | (() => unknown),
+  observe: null as null | ((child: ChildProcessWithoutNullStreams) => void),
+}));
 
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>();
   return {
     ...actual,
-    spawn: (...args: Parameters<typeof actual.spawn>) =>
-      spawnHook.override ? spawnHook.override() : actual.spawn(...args),
+    spawn: (...args: Parameters<typeof actual.spawn>) => {
+      if (spawnHook.override) return spawnHook.override();
+      const child = actual.spawn(...args);
+      spawnHook.observe?.(child as ChildProcessWithoutNullStreams);
+      return child;
+    },
   };
+});
+
+describe('normal app-server exit with inherited pipes', () => {
+  it.each([
+    { scenario: 'successful turn', code: 0, stderrOnly: false, duringInitialize: false },
+    { scenario: 'nonzero exit with stderr alone held open', code: 27, stderrOnly: true, duringInitialize: false },
+    { scenario: 'nonzero exit with initialize pending', code: 28, stderrOnly: false, duringInitialize: true },
+  ])('drains output and settles after $scenario', async ({ code, stderrOnly, duringInitialize }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'cez-codex-drain-'));
+    const pidFile = join(dir, 'descendant.pid');
+    const events: AgentEvent[] = [];
+    const ui: UiEvent[] = [];
+    let child!: ChildProcessWithoutNullStreams;
+    let exited = false;
+    let eof = false;
+    let closed = false;
+    spawnHook.observe = (spawned) => {
+      child = spawned;
+      child.once('exit', () => { exited = true; });
+      child.stdout.once('end', () => { eof = true; });
+      child.once('close', () => { closed = true; });
+    };
+    const session = new CodexAppServerRunner({ bin: MOCK_BIN, timeoutMs: 0 }).startSession({
+      userPrompt: 'check the working tree', cwd: process.cwd(),
+      env: {
+        MOCK_CODEX_DESCENDANT_PID_FILE: pidFile,
+        MOCK_CODEX_EXIT_CODE: String(code),
+        ...(stderrOnly ? { MOCK_CODEX_HOLD_STDERR_ONLY: '1' } : {}),
+        ...(duringInitialize ? { MOCK_CODEX_EXIT_DURING_INITIALIZE: '1' } : {}),
+      },
+    }, (event) => events.push(event), { autoEndAfterFirstTurn: true, onUiEvent: (event) => ui.push(event) });
+    let settled = false;
+    const outcome = session.result.then(
+      (result) => { settled = true; return { result }; },
+      (error: Error) => { settled = true; return { error: error.message }; },
+    );
+
+    try {
+      await expect.poll(() => exited, { timeout: 3_000 }).toBe(true);
+      expect(child.exitCode).toBe(code);
+      expect(process.kill(Number(readFileSync(pidFile, 'utf8')), 0)).toBe(true);
+      expect(session.open).toBe(false);
+      expect(closed).toBe(false);
+      if (!stderrOnly) expect(eof).toBe(false);
+      await expect.poll(() => ({
+        settled, stderrReleased: child.stderr.destroyed, stdoutReleased: child.stdout.destroyed,
+      }), {
+        timeout: 3_000, message: `after direct exit ${code}, the result and both pipes must settle before descendant cleanup`,
+      }).toEqual({ settled: true, stderrReleased: true, stdoutReleased: true });
+
+      if (code === 0) {
+        expect(await outcome).toMatchObject({ result: { text: 'Checking the working tree.', tokensUsed: 1500 } });
+        expect(events.filter((event) => event.type === 'done')).toHaveLength(1);
+      } else {
+        expect(await outcome).toEqual({ error: `codex app-server exited with code ${code} — final mock stderr` });
+        expect(events.filter((event) => event.type === 'error')).toHaveLength(1);
+      }
+      if (!duringInitialize) {
+        expect(events).toContainEqual({ type: 'text', text: 'Checking the working tree.' });
+        expect(ui.filter((event) => event.type === 'turn.completed')).toHaveLength(1);
+      }
+    } finally {
+      spawnHook.observe = null;
+      if (child.exitCode === null && child.signalCode === null) session.interrupt();
+      if (existsSync(pidFile)) {
+        const pid = Number(readFileSync(pidFile, 'utf8'));
+        try { process.kill(pid, 'SIGKILL'); } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+        }
+      }
+      await expect.poll(() => closed, { timeout: 2_000 }).toBe(true);
+      rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+    }
+  }, 10_000);
 });
 
 /**
@@ -698,6 +778,14 @@ describe('SIGTERM→SIGKILL escalation for an app-server that survives SIGTERM',
       void session.result.then(() => { resultSettled = true; }, () => { resultSettled = true; });
       try {
         await started;
+        if (holdStdoutOpen) {
+          // An interactive app-server can stay idle much longer than the drain grace.
+          vi.useFakeTimers();
+          try { await vi.advanceTimersByTimeAsync(2_000); } finally { vi.useRealTimers(); }
+          expect(resultSettled).toBe(false);
+          expect(stdout.destroyed).toBe(false);
+          expect(fake.signals).toEqual([]);
+        }
         expect(session.open).toBe(true);
         expect(fake.child.stdin.writable).toBe(true);
         fake.exit(0);
@@ -715,6 +803,7 @@ describe('SIGTERM→SIGKILL escalation for an app-server that survives SIGTERM',
         }
       } finally {
         stdout.end();
+        fake.child.stderr.end();
         await session.result;
         fake.child.stdin.destroy();
         fake.child.stderr.destroy();
@@ -812,12 +901,17 @@ describe('SIGTERM→SIGKILL escalation for an app-server that survives SIGTERM',
       await started;
       session.hardStop?.();
       fake.exit(143); // the app-server is gone; stdout stays open, as if a grandchild held it
+      stdout.write(`${JSON.stringify({
+        method: 'item/completed',
+        params: { threadId: 'thread-1', item: { type: 'agentMessage', id: 'final', text: 'Final buffered output.' } },
+      })}\n`);
       await new Promise<void>((resolve) => setImmediate(resolve));
       expect(exited).toBe(true);
       expect(stdout.readableEnded).toBe(false);
 
-      await expect(session.result).resolves.toMatchObject({ sessionId: 'thread-1' });
+      await expect(session.result).resolves.toMatchObject({ sessionId: 'thread-1', text: 'Final buffered output.' });
       expect(stdout.destroyed).toBe(true);
+      expect(fake.child.stderr.destroyed).toBe(true);
     } finally {
       fake.child.stdin.destroy();
       fake.child.stderr.destroy();

@@ -8,7 +8,8 @@
 // `MOCK_CODEX_IGNORE_EOF=1` switches to the #703 teardown shape instead: the
 // server stays deaf to stdin EOF (the CLI hang the EOF watchdog exists for)
 // and handles SIGTERM itself, exiting 143 rather than dying from the signal.
-import { appendFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { appendFileSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
 // The same fixture can stand in for the executable at provider-auth time.
@@ -101,6 +102,19 @@ function resumeLocked() {
 
 const ignoreEof = process.env.MOCK_CODEX_IGNORE_EOF === '1';
 const requestsFile = process.env.CEZ_MOCK_CODEX_REQUESTS_FILE;
+const descendantPidFile = process.env.MOCK_CODEX_DESCENDANT_PID_FILE;
+const exitCode = Number(process.env.MOCK_CODEX_EXIT_CODE ?? 0);
+function exitWithInheritedPipes() {
+  // Keep the selected handles open after this app-server exits. The test kills
+  // this exact PID in finally, and the sleeper also has its own finite lifetime.
+  const descendant = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)'], {
+    detached: true,
+    windowsHide: true,
+    stdio: ['ignore', process.env.MOCK_CODEX_HOLD_STDERR_ONLY ? 'ignore' : 'inherit', 'inherit'],
+  });
+  writeFileSync(descendantPidFile, String(descendant.pid));
+  process.stderr.write('final mock stderr\n', () => process.exit(exitCode));
+}
 let heldTurnId;
 if (ignoreEof) {
   process.on('SIGTERM', () => process.exit(143));
@@ -129,6 +143,10 @@ rl.on('line', (line) => {
       ? { method: 'turn/completed', params: { turn: { id: 'turn_mock_1', status: 'completed' } } }
       : { method: 'turn/failed', params: { turn: { id: 'turn_mock_1', status: 'failed' }, error: { message: 'bad answer' } } });
   } else if (msg.method === 'initialize') {
+    if (descendantPidFile && process.env.MOCK_CODEX_EXIT_DURING_INITIALIZE) {
+      exitWithInheritedPipes();
+      return;
+    }
     emit({ id: msg.id, result: { userAgent: 'mock-codex/0.0.0' } });
   } else if (msg.method === 'thread/start' || msg.method === 'thread/resume' || msg.method === 'thread/fork') {
     const expectedSandbox = process.env.CEZ_CODEX_NETWORK === '0' ? 'workspace-write' : 'danger-full-access';
@@ -328,5 +346,7 @@ rl.on('line', (line) => {
 });
 
 rl.on('close', () => {
-  if (!ignoreEof) process.exit(0);
+  if (ignoreEof) return;
+  if (descendantPidFile) exitWithInheritedPipes();
+  else process.exit(0);
 });
