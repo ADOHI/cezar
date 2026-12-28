@@ -238,7 +238,8 @@ class CodexSession implements AgentSession {
       throw codexSpawnError(err, bin);
     }
 
-    this.hasExited = trackChildExit(this.child);
+    const hasExited = trackChildExit(this.child);
+    this.hasExited = hasExited;
     this.processExited = new Promise<void>((resolve) => {
       if (this.hasExited()) resolve();
       else this.child.once('exit', () => resolve());
@@ -330,7 +331,7 @@ class CodexSession implements AgentSession {
 
       const exitCode = await waitForCodexAppServerExit(this.child);
       // Bootstrap may already have failed, but still drain the exited child's output.
-      if (this.hasExited()) await Promise.allSettled([stdoutDrained, stderrDrained]);
+      if (hasExited()) await Promise.allSettled([stdoutDrained, stderrDrained]);
       if (killTimer) clearTimeout(killTimer);
       if (this.eofTermTimer) clearTimeout(this.eofTermTimer);
       if (this.eofKillTimer) clearTimeout(this.eofKillTimer);

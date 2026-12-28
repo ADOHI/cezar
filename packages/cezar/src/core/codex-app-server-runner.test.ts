@@ -759,6 +759,7 @@ describe('SIGTERM→SIGKILL escalation for an app-server that survives SIGTERM',
     async (holdStdoutOpen) => {
       const fake = signallableChild();
       const stdout = fake.child.stdout as PassThrough;
+      const stderr = fake.child.stderr as PassThrough;
       spawnHook.override = () => fake.child;
       let firstTurn: () => void = () => {};
       const started = new Promise<void>((resolve) => { firstTurn = resolve; });
@@ -803,10 +804,10 @@ describe('SIGTERM→SIGKILL escalation for an app-server that survives SIGTERM',
         }
       } finally {
         stdout.end();
-        fake.child.stderr.end();
+        stderr.end();
         await session.result;
         fake.child.stdin.destroy();
-        fake.child.stderr.destroy();
+        stderr.destroy();
         spawnHook.override = null;
       }
     },
