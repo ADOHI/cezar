@@ -12,12 +12,13 @@ import { EOF_KILL_GRACE_MS, EOF_TERM_GRACE_MS, KILL_GRACE_MS } from './claude-cl
 import { CodexAppServerRunner, codexThreadOverrides, userInputAnswers } from './codex-app-server-runner.js';
 import { recordOwnSignal, resetOwnSignalsForTests } from './process-signals.ts';
 import { RunStore } from '../runs/store.ts';
+import { removeTempDir } from '../test-fixtures/remove-temp-dir.testkit.ts';
 
 const MOCK_BIN = fileURLToPath(
   new URL('./__fixtures__/codex/mock-codex-app-server.mjs', import.meta.url),
 );
 
-type RpcRequest = { method?: string; params?: Record<string, unknown> };
+type RpcRequest = { id?: number | string; method?: string; params?: Record<string, unknown> };
 
 function requestsFrom(file: string): RpcRequest[] {
   if (!existsSync(file)) return [];
@@ -1104,6 +1105,48 @@ describe('the artifacts directory under the Codex sandbox (spec 2026-10-22-html-
     });
   });
 });
+
+it('defers an engine message at a native Codex requestUserInput', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cezar-codex-native-input-'));
+  const file = join(dir, 'requests.ndjson');
+  const asks: string[] = [];
+  const events: AgentEvent[] = [];
+  const report = [{ type: 'text', text: 'Child task completed.' }] as const;
+  const session = new CodexAppServerRunner({ bin: MOCK_BIN, timeoutMs: 12_000 }).startSession({
+    userPrompt: 'mock:native-codex-ask',
+    cwd: dir,
+    env: { CEZ_MOCK_CODEX_REQUESTS_FILE: file },
+  }, (event) => events.push(event), {
+    onUiEvent: (event) => {
+      if (event.type === 'ask.requested') asks.push(event.requestId);
+    },
+  });
+  const settled = session.result.catch(() => undefined);
+  try {
+    await expect.poll(() => asks, { timeout: 5_000 }).toEqual(['codex-ask-1']);
+    expect(session.sendMessage([...report], { userAuthored: false })).toBe(false);
+    expect(session.sendMessage([{ type: 'text', text: 'Library: Vitest' }], { userAuthored: true })).toBe(true);
+    await expect.poll(() => events.filter((event) => event.type === 'turn-end').length, { timeout: 5_000 }).toBe(1);
+    expect(session.sendMessage([...report], { userAuthored: false })).toBe(true);
+    await expect.poll(() => events.filter((event) => event.type === 'turn-end').length, { timeout: 5_000 }).toBe(2);
+    session.end();
+    await session.result;
+
+    const requests = requestsFrom(file);
+    expect(requests.filter((frame) => frame.id === 'ask-1')).toEqual([
+      { id: 'ask-1', result: { answers: { library: { answers: ['Vitest'] } } } },
+    ]);
+    expect(requests.filter((frame) => frame.method === 'turn/start').map((frame) => frame.params?.input)).toMatchObject([
+      [{ type: 'text', text: 'mock:native-codex-ask' }],
+      report,
+    ]);
+    expect(requests.some((frame) => frame.method === 'turn/steer')).toBe(false);
+  } finally {
+    if (session.open) session.interrupt();
+    await settled;
+    await removeTempDir(dir);
+  }
+}, 25_000);
 
 describe('userInputAnswers — the ask card answer read back for requestUserInput', () => {
   const questions = [

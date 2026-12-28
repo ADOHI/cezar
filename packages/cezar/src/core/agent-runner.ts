@@ -328,8 +328,11 @@ export interface AgentSession {
    *  tree (agents spawn Bash children under it). Absent when the spawn
    *  failed before a pid existed. Feeds live resource telemetry (#348). */
   readonly pid?: number;
-  /** Write a user message into the live session. False when it is closed. */
-  sendMessage(content: ContentBlock[]): boolean;
+  /** Deliver a message to the live session. Omitted options allow human answers.
+   *  False if the session is closed or a native prompt is waiting for a human
+   *  and the caller passes `{ userAuthored: false }`. In either case the message
+   *  is unaccepted and the caller can retry it when delivery is safe. */
+  sendMessage(content: ContentBlock[], options?: { userAuthored: boolean }): boolean;
   /** Graceful close: end input, then a SIGTERM→SIGKILL watchdog. */
   end(): void;
   /** Hard stop (used by cancel). */

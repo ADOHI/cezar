@@ -328,8 +328,9 @@ class OpencodeSession implements AgentSession {
     return this.child.pid;
   }
 
-  sendMessage(content: ContentBlock[]): boolean {
+  sendMessage(content: ContentBlock[], options?: { userAuthored: boolean }): boolean {
     if (!this.serverOpen) return false;
+    if (options?.userAuthored === false && (this.pendingPermissions.length > 0 || this.pendingQuestion)) return false;
     if (this.autoEndTimer) {
       clearTimeout(this.autoEndTimer);
       this.autoEndTimer = undefined;
@@ -1076,7 +1077,7 @@ class OpencodeSession implements AgentSession {
   }
 
   /** OpenCode's native `question` tool blocks the session until it is answered; show it as an
-   *  ask card and hold the next message back as the answer (#1652). */
+   *  ask card and use the next human message as the answer (#1652). */
   private handleQuestion(props: Record<string, unknown>): void {
     const id = stringField(props, 'id');
     if (!id) return;

@@ -404,8 +404,9 @@ class CodexSession implements AgentSession {
     return this.child.pid;
   }
 
-  sendMessage(content: ContentBlock[]): boolean {
+  sendMessage(content: ContentBlock[], options?: { userAuthored: boolean }): boolean {
     if (!this.stdinOpen) return false;
+    if (options?.userAuthored === false && this.pendingUserInput) return false;
     if (this.autoEndTimer) {
       clearTimeout(this.autoEndTimer);
       this.autoEndTimer = undefined;

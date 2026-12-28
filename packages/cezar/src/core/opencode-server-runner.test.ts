@@ -7,11 +7,12 @@ import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AgentEvent } from './agent-runner.ts';
+import type { AgentEvent, ContentBlock } from './agent-runner.ts';
 import type { UiEvent } from './ui-events.ts';
 import { parseUsageLimit } from './usage-limit.ts';
 import { agentTmpDir } from '../runs/agent-tmpdir.ts';
 import { provisionSkills } from '../skills-provision.ts';
+import { removeTempDir } from '../test-fixtures/remove-temp-dir.testkit.ts';
 import {
   KILL_GRACE_MS,
   OpencodeServerRunner,
@@ -1152,6 +1153,72 @@ describe('a session.status retry the turn cannot outwait', () => {
     expect(errors(events)).toEqual([]);
     expect(events.some((e) => e.type === 'turn-end')).toBe(true);
   }, 30_000);
+});
+
+describe('engine messages during native OpenCode prompts', () => {
+  const mockBin = fileURLToPath(new URL('./__fixtures__/opencode/mock-opencode-serve.mjs', import.meta.url));
+
+  it.each([
+    {
+      kind: 'question',
+      prompt: 'pick one #question',
+      requestId: 'opencode-que_mock_1',
+      reportText: 'Approach: Approach A',
+      answer: 'Approach: Approach B',
+      options: undefined,
+      expected: 'question answered {"answers":[["Approach B"]]}',
+      replyRoute: 'POST /question/que_mock_1/reply',
+    },
+    {
+      kind: 'permission',
+      prompt: 'write it #permission /home/u/probe.txt',
+      requestId: 'opencode-permission-per_mock_1',
+      reportText: 'Always allow',
+      answer: 'Allow once',
+      options: { userAuthored: true },
+      expected: 'permission once',
+      replyRoute: 'POST /permission/per_mock_1/reply',
+    },
+  ])('defers an engine message at a native OpenCode $kind', async ({ prompt, requestId, reportText, answer, options, expected, replyRoute }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'cezar-opencode-native-input-'));
+    const prompts = join(dir, 'prompts.ndjson');
+    const requests = join(dir, 'requests.log');
+    const asks: string[] = [];
+    const events: AgentEvent[] = [];
+    const report: ContentBlock[] = [{ type: 'text', text: reportText }];
+    const session = new OpencodeServerRunner({ bin: mockBin, timeoutMs: 12_000 }).startSession({
+      userPrompt: prompt,
+      cwd: dir,
+      env: { MOCK_PROMPTS_FILE: prompts, MOCK_REQUESTS_FILE: requests },
+    }, (event) => events.push(event), {
+      canAskPermission: () => true,
+      onUiEvent: (event) => {
+        if (event.type === 'ask.requested') asks.push(event.requestId);
+      },
+    });
+    const settled = session.result.catch(() => undefined);
+    try {
+      await expect.poll(() => asks, { timeout: 5_000 }).toEqual([requestId]);
+      expect(session.sendMessage(report, { userAuthored: false })).toBe(false);
+      const content: ContentBlock[] = [{ type: 'text', text: answer }];
+      const accepted = options ? session.sendMessage(content, options) : session.sendMessage(content);
+      expect(accepted).toBe(true);
+      await expect.poll(() => events.filter((event) => event.type === 'turn-end').length, { timeout: 5_000 }).toBe(1);
+      expect(events).toContainEqual({ type: 'text', text: expected });
+      expect(session.sendMessage(report, { userAuthored: false })).toBe(true);
+      await expect.poll(() => events.filter((event) => event.type === 'turn-end').length, { timeout: 5_000 }).toBe(2);
+      session.end();
+      await session.result;
+
+      expect(readFileSync(prompts, 'utf8').trim().split('\n').map((line) => JSON.parse(line))).toEqual([prompt, reportText]);
+      const replies = readFileSync(requests, 'utf8').split('\n').filter((line) => /^POST \/(permission|question)\//.test(line));
+      expect(replies).toEqual([replyRoute]);
+    } finally {
+      if (session.open) session.interrupt();
+      await settled;
+      await removeTempDir(dir);
+    }
+  }, 25_000);
 });
 
 /** #1652: OpenCode's native `question` tool blocks the session until /question/:id/reply. */

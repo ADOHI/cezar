@@ -81,12 +81,19 @@ A live session over one spawned process, alive between turns:
 interface AgentSession {
   result: Promise<AgentRunResult>;   // resolves when the process exits
   readonly pid?: number;             // root of the run's process tree (resource telemetry, #348)
-  sendMessage(content: ContentBlock[]): boolean;  // false when closed
+  sendMessage(content: ContentBlock[], options?: { userAuthored: boolean }): boolean;
   end(): void;                       // graceful: end input, SIGTERM→SIGKILL watchdog
   interrupt(): void;                 // hard stop (cancel)
   readonly open: boolean;
 }
 ```
+
+Omit options or pass `{ userAuthored: true }` for human input, including answers
+to native prompts. Pass `{ userAuthored: false }` for engine messages. While a
+Codex `requestUserInput` or an OpenCode question or permission prompt is waiting
+for a human, the runner returns `false` for engine messages without consuming
+the prompt or sending a reply. A closed session also returns `false`. The caller
+can retry an unaccepted message when delivery is safe.
 
 A termination the runner itself caused is **not** an agent failure (#703).
 `end()` arms a SIGTERM→SIGKILL watchdog for CLIs that ignore EOF, and
