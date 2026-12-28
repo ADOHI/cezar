@@ -1,4 +1,4 @@
-import type { RunRecord, RunStore } from '../runs/store.ts';
+import type { RunRecord, RunStore, SessionCloseStall } from '../runs/store.ts';
 import type { ManagerEngine } from './engine.ts';
 import { taskEventOf } from './snapshot.ts';
 
@@ -13,7 +13,7 @@ export interface TaskReportWatch {
   projectId: () => string | Promise<string>;
   dataDir: string;
   store: RunStore;
-  engine: Pick<ManagerEngine, 'taskChanged' | 'reconcileProject'> & Partial<Pick<ManagerEngine, 'taskEnded'>>;
+  engine: Pick<ManagerEngine, 'taskChanged' | 'reconcileProject'> & Partial<Pick<ManagerEngine, 'taskEnded' | 'taskSessionCloseStalled'>>;
   /** `CEZ_MANAGERS=0` posts nothing. */
   enabled: () => boolean;
 }
@@ -66,10 +66,23 @@ export function watchTaskReports(watch: TaskReportWatch): () => void {
     ends.delete(runId);
     ended(runId, undefined);
   };
+  let watching = true;
+  const onCloseStalled = (stall: SessionCloseStall) => {
+    if (!watch.engine.taskSessionCloseStalled || !watch.enabled()) return;
+    void Promise.resolve().then(watch.projectId).then((projectId) => {
+      if (!watching || !watch.enabled() || !stall.isCurrent()) return;
+      const run = watch.store.getRun(stall.runId);
+      if (!run || run.archived) return;
+      watch.engine.taskSessionCloseStalled?.(projectId, run, stall.id);
+    }).catch(warn);
+  };
   watch.store.on('run', onRun);
   watch.store.on('deleted', onDeleted);
+  watch.store.on('session-close-stalled', onCloseStalled);
   return () => {
+    watching = false;
     watch.store.off('run', onRun);
     watch.store.off('deleted', onDeleted);
+    watch.store.off('session-close-stalled', onCloseStalled);
   };
 }
