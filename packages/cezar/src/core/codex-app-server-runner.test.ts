@@ -5,10 +5,10 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentEvent } from './agent-runner.js';
 import type { UiEvent } from './ui-events.ts';
-import { KILL_GRACE_MS } from './claude-cli-runner.js';
+import { EOF_KILL_GRACE_MS, EOF_TERM_GRACE_MS, KILL_GRACE_MS } from './claude-cli-runner.js';
 import { CodexAppServerRunner, codexThreadOverrides, userInputAnswers } from './codex-app-server-runner.js';
 import { recordOwnSignal, resetOwnSignalsForTests } from './process-signals.ts';
 import { RunStore } from '../runs/store.ts';
@@ -716,7 +716,7 @@ describe('SIGTERM→SIGKILL escalation for an app-server that survives SIGTERM',
   function signallableChild(): {
     child: ChildProcessWithoutNullStreams;
     signals: NodeJS.Signals[];
-    exit: (code: number) => void;
+    exit: (code: number | null, signal?: NodeJS.Signals | null) => void;
   } {
     const signals: NodeJS.Signals[] = [];
     const emitter = new EventEmitter();
@@ -735,9 +735,9 @@ describe('SIGTERM→SIGKILL escalation for an app-server that survives SIGTERM',
         return true;
       },
     }) as unknown as ChildProcessWithoutNullStreams;
-    const exit = (code: number) => {
-      Object.assign(child, { exitCode: code });
-      emitter.emit('exit', code, null);
+    const exit = (code: number | null, signal: NodeJS.Signals | null = null) => {
+      Object.assign(child, { exitCode: code, signalCode: signal });
+      emitter.emit('exit', code, signal);
     };
     return { child, signals, exit };
   }
@@ -779,14 +779,6 @@ describe('SIGTERM→SIGKILL escalation for an app-server that survives SIGTERM',
       void session.result.then(() => { resultSettled = true; }, () => { resultSettled = true; });
       try {
         await started;
-        if (holdStdoutOpen) {
-          // An interactive app-server can stay idle much longer than the drain grace.
-          vi.useFakeTimers();
-          try { await vi.advanceTimersByTimeAsync(2_000); } finally { vi.useRealTimers(); }
-          expect(resultSettled).toBe(false);
-          expect(stdout.destroyed).toBe(false);
-          expect(fake.signals).toEqual([]);
-        }
         expect(session.open).toBe(true);
         expect(fake.child.stdin.writable).toBe(true);
         fake.exit(0);
@@ -812,6 +804,151 @@ describe('SIGTERM→SIGKILL escalation for an app-server that survives SIGTERM',
       }
     },
   );
+
+  describe('with a fake clock from session creation', () => {
+    let fake: ReturnType<typeof signallableChild>;
+    let stdout: PassThrough;
+    let stderr: PassThrough;
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+      fake = signallableChild();
+      stdout = fake.child.stdout as PassThrough;
+      stderr = fake.child.stderr as PassThrough;
+      spawnHook.override = () => fake.child;
+    });
+
+    afterEach(() => {
+      fake.child.stdin.destroy();
+      stdout.destroy();
+      stderr.destroy();
+      spawnHook.override = null;
+      vi.useRealTimers();
+    });
+
+    function start(answerRequests = false) {
+      const methods: string[] = [];
+      const events: AgentEvent[] = [];
+      const ui: UiEvent[] = [];
+      const settled = vi.fn();
+      fake.child.stdin.on('data', (chunk: Buffer) => {
+        const { id, method } = JSON.parse(chunk.toString()) as { id?: number; method: string };
+        methods.push(method);
+        if (!answerRequests || id === undefined) return;
+        const result = method === 'thread/start'
+          ? { thread: { id: 'thread-1' } }
+          : method === 'turn/start' ? { turn: { id: 'turn-1' } } : {};
+        stdout.write(`${JSON.stringify({ id, result })}\n`);
+      });
+      const session = new CodexAppServerRunner({ bin: 'codex' }).startSession(
+        { userPrompt: 'do it', cwd: process.cwd(), timeoutMs: 0 },
+        (event) => events.push(event),
+        { onUiEvent: (event) => ui.push(event) },
+      );
+      void session.result.then(settled, settled);
+      return { session, events, ui, methods, settled };
+    }
+
+    it.each([
+      { code: 143, signal: null },
+      { code: 137, signal: null },
+      { code: null, signal: 'SIGKILL' },
+    ] as const)('preserves unanswered initialize failure after the EOF watchdog (code $code, signal $signal)', async ({ code, signal }) => {
+      const { session, events, methods, settled } = start();
+      expect(methods).toEqual(['initialize']);
+      stdout.end();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fake.child.stdin.writableEnded).toBe(true);
+      expect(settled).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(EOF_TERM_GRACE_MS);
+      expect(fake.signals).toEqual(['SIGTERM']);
+      if (code !== 143) {
+        await vi.advanceTimersByTimeAsync(EOF_KILL_GRACE_MS);
+        expect(fake.signals).toEqual(['SIGTERM', 'SIGKILL']);
+      }
+      fake.exit(code, signal);
+      stderr.end();
+      await expect(session.result).rejects.toThrow(/^codex app-server exited$/);
+      expect(settled).toHaveBeenCalledTimes(1);
+      expect(events.filter((event) => event.type === 'done')).toEqual([]);
+    });
+
+    it.each([
+      { stop: 'interrupt', code: 143, signals: ['SIGTERM'] },
+      { stop: 'hardStop', code: 137, signals: ['SIGTERM', 'SIGKILL'] },
+    ] as const)('resolves after explicit $stop during unanswered initialize (exit $code)', async ({ stop, code, signals }) => {
+      const { session, events, methods, settled } = start();
+      expect(methods).toEqual(['initialize']);
+      session[stop]!();
+      stdout.end();
+      await vi.advanceTimersByTimeAsync(stop === 'hardStop' ? KILL_GRACE_MS : 0);
+      expect(fake.signals).toEqual(signals);
+      expect(settled).not.toHaveBeenCalled();
+
+      fake.exit(code);
+      stderr.end();
+      await expect(session.result).resolves.toMatchObject({ text: '' });
+      expect(settled).toHaveBeenCalledTimes(1);
+      expect(events).toEqual([
+        { type: 'note', message: expect.stringContaining(`terminated by cezar (code ${code})`) },
+        { type: 'done' },
+      ]);
+    });
+
+    it.each([0, 27])('drains inherited pipes for exactly 1000 ms after exit %i', async (code) => {
+      const { session, events, ui, methods, settled } = start(true);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(methods).toEqual(['initialize', 'initialized', 'thread/start', 'turn/start']);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(session.open).toBe(true);
+      expect(stdout.destroyed).toBe(false);
+      expect(stderr.destroyed).toBe(false);
+      expect(settled).not.toHaveBeenCalled();
+      expect(fake.signals).toEqual([]);
+      expect(events.filter((event) => event.type === 'error' || event.type === 'done')).toEqual([]);
+
+      fake.exit(code);
+      await session.processExited;
+      expect(session.open).toBe(false);
+      expect(session.sendMessage([{ type: 'text', text: 'too late' }])).toBe(false);
+      await vi.advanceTimersByTimeAsync(500);
+      const finalText = 'Final output after direct exit.';
+      stdout.write(`${JSON.stringify({
+        method: 'item/completed',
+        params: { threadId: 'thread-1', item: { type: 'agentMessage', id: 'final', text: finalText } },
+      })}\n`);
+      await vi.advanceTimersByTimeAsync(400);
+      stderr.write('late mock diagnostic\n');
+      await vi.advanceTimersByTimeAsync(99);
+
+      expect(events.filter((event) => event.type === 'text')).toEqual([{ type: 'text', text: finalText }]);
+      expect(ui.filter((event) => event.type === 'item.completed')).toHaveLength(1);
+      expect(stdout.destroyed).toBe(false);
+      expect(stderr.destroyed).toBe(false);
+      expect(settled).not.toHaveBeenCalled();
+      expect(events.filter((event) => event.type === 'error' || event.type === 'done')).toEqual([]);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toHaveBeenCalledTimes(1);
+      const message = 'codex app-server exited with code 27 — late mock diagnostic';
+      if (code === 0) {
+        await expect(session.result).resolves.toMatchObject({ text: finalText, sessionId: 'thread-1' });
+      } else {
+        await expect(session.result).rejects.toThrow(message);
+      }
+      expect(stdout.destroyed).toBe(true);
+      expect(stderr.destroyed).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(settled).toHaveBeenCalledTimes(1);
+      expect(fake.signals).toEqual([]);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(events.filter((event) => event.type === 'error' || event.type === 'done')).toEqual([
+        code === 0 ? { type: 'done' } : { type: 'error', message },
+      ]);
+    });
+  });
 
   it('escalates on the wall-clock timeout even after Node flagged the child as killed', () => {
     withFakeChild((fake) => {

@@ -282,6 +282,7 @@ class CodexSession implements AgentSession {
 
     this.result = (async (): Promise<AgentRunResult> => {
       let sessionError: unknown;
+      let closingAfterFailure = false;
       const readLoop = async () => {
         for await (const line of readNdjson(this.child.stdout)) {
           if (this.timedOut) break;
@@ -319,7 +320,9 @@ class CodexSession implements AgentSession {
           sessionError = err;
           // Bootstrap failed before a usable turn exists. Closing stdin lets
           // app-server exit normally; end() also owns the TERM/KILL watchdog
-          // if a broken child ignores EOF.
+          // if a broken child ignores EOF. Remember if the failure initiated
+          // the close so the watchdog's exit status cannot mask it.
+          closingAfterFailure = this.stdinOpen;
           this.end();
         }
       } finally {
@@ -358,9 +361,10 @@ class CodexSession implements AgentSession {
         return base;
       }
 
-      // Our own EOF watchdog / cancel signal coming back as 143/137 — the
-      // teardown cezar asked for, not a codex failure (#703).
+      // A normal EOF watchdog or explicit stop can return 143/137 (#703).
+      // Failure-triggered cleanup reports the original error.
       if (this.terminatedByCezar && isSignalTerminationExit(exitCode)) {
+        if (closingAfterFailure) throw sessionError;
         this.emit({
           type: 'note',
           message: `codex app-server did not exit on its own after close; terminated by cezar (code ${exitCode})`,
@@ -385,7 +389,7 @@ class CodexSession implements AgentSession {
         this.emit({ type: 'error', message });
         throw new Error(message);
       }
-      if (sessionError && !this.terminatedByCezar) throw sessionError;
+      if (sessionError && (!this.terminatedByCezar || closingAfterFailure)) throw sessionError;
 
       this.emit({ type: 'done' });
       return base;
