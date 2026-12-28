@@ -51,9 +51,10 @@ describe('attention', () => {
     expect(asked.map((item) => item.kind)).toEqual(['task-needs-you']);
   });
 
-  it('flags a running task with no activity for hours', () => {
-    const items = taskAttention('p', [run({ id: 'r', status: 'running', startedAt: '2026-10-31T01:00:00.000Z' })], NOW);
-    expect(items.map((item) => item.kind)).toEqual(['task-stalled']);
+  it('keeps the two-hour threshold for an ordinary running task', () => {
+    const runs = [run({ id: 'r', status: 'running', startedAt: '2026-10-31T10:00:00.000Z' })];
+    expect(taskAttention('p', runs, NOW)).toEqual([]);
+    expect(taskAttention('p', runs, NOW + 1).map((item) => item.kind)).toEqual(['task-stalled']);
   });
 
   it('reads pull requests, and a conflict beats ready', () => {

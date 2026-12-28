@@ -9434,6 +9434,7 @@ export function createAppParts(deps: ServerDeps) {
         name: project.name || basename(project.root),
         root: project.root,
         available: existsSync(project.root),
+        isSessionClosing: (runId: string) => owned?.manager.isSessionClosing(runId) ?? false,
         runs: () => {
           if (owned) return owned.store.listRuns();
           const dataDir = join(project.root, '.ai/cezar');

@@ -29,6 +29,8 @@ export interface ManagerProjectSource {
   root: string;
   available: boolean;
   runs(): RunRecord[];
+  /** A live owner has already requested close and handles its own deadline. */
+  isSessionClosing?(runId: string): boolean;
   /** Enabled automations whose newest log line is an error. Empty for a project not open here. */
   automationFailures(): Array<{ id: string; name: string; reason?: string; at: string }>;
 }
@@ -187,7 +189,7 @@ export const settledKey = (kind: 'task-failed' | 'task-review' | 'task-finished'
   `${kind}:${projectId}:${run.id}:${run.finishedAt}`;
 
 /** Keys carry the moment a thing happened, so the same task failing again is news again. */
-export function taskAttention(projectId: string, runs: RunRecord[], now: number): ManagerAttentionItem[] {
+export function taskAttention(projectId: string, runs: RunRecord[], now: number, isSessionClosing?: (runId: string) => boolean): ManagerAttentionItem[] {
   const items: ManagerAttentionItem[] = [];
   for (const run of runs) {
     if (run.archived) continue;
@@ -208,7 +210,7 @@ export function taskAttention(projectId: string, runs: RunRecord[], now: number)
       items.push({ ...base, key: settledKey('task-review', projectId, run), kind: 'task-review', since: finished });
     } else if (run.status === 'done' && unseenSince(run, finished) && now - Date.parse(finished ?? '') < RECENT_FAILURE_MS) {
       items.push({ ...base, key: settledKey('task-finished', projectId, run), kind: 'task-finished', since: finished });
-    } else if (run.status === 'running' && now - Date.parse(lastActivityAt(run)) > STALLED_MS) {
+    } else if (run.status === 'running' && run.activity !== 'monitoring' && !isSessionClosing?.(run.id) && now - Date.parse(lastActivityAt(run)) > STALLED_MS) {
       const since = lastActivityAt(run);
       items.push({ ...base, key: `task-stalled:${projectId}:${run.id}:${since}`, kind: 'task-stalled', since });
     }
@@ -348,7 +350,7 @@ export async function buildSnapshot(
           tasks: snapshotTasks(runs),
           prs,
         },
-        attention: [...taskAttention(source.id, runs, now), ...prAttention(source.id, prs), ...failures],
+        attention: [...taskAttention(source.id, runs, now, source.isSessionClosing), ...prAttention(source.id, prs), ...failures],
       };
     }
   };

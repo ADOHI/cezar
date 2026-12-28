@@ -2139,6 +2139,28 @@ export class ManagerEngine {
     this.deliverFollowed(projectId, dataDir, [run], getRun);
   }
 
+  /** A stalled close goes directly to followers, including the manager following its dispatch root. */
+  taskSessionCloseStalled(projectId: string, run: RunRecord, closeId: string): void {
+    if (this.disposed) return;
+    const ownKey = followKey(projectId, run.id);
+    const rootKey = followKey(projectId, run.dispatch?.rootRunId ?? run.id);
+    const messageId = `task-close-stalled:${projectId}:${run.id}:${closeId}`;
+    const title = run.titleSummary ?? run.title;
+    for (const manager of this.deps.store.list()) {
+      if (!connectedTo(manager, projectId)) continue;
+      const { follows } = this.deps.store.state(manager.id);
+      if ((!follows[ownKey] && !follows[rootKey]) || this.deps.store.message(manager.id, messageId)) continue;
+      this.postDirect(manager.id, {
+        messageId,
+        turn: 'watch',
+        text: `[[task:${projectId}/${run.id}]]\n\nThe task session close stalled. Cezar requested shutdown and is still waiting for the session to end.`,
+        headline: `${title}: session close stalled`.slice(0, HEADLINE_LIMIT),
+        fields: {},
+        attentionKeys: [],
+      });
+    }
+  }
+
   /** A project's whole run list, at attach and at boot: what happened while nobody listened. */
   reconcileProject(projectId: string, dataDir: string, runs: RunRecord[]): void {
     const byId = new Map(runs.map((run) => [run.id, run]));

@@ -110,7 +110,7 @@ import { baseDivergence, createOrSwitchBranch } from '../server/git-changes.ts';
 import { grantsFileWrites, isReadOnlyWorkflow, readOnlyWorkflowRefusal, workflowSupportsBackend } from './capabilities.ts';
 import { getHeadCommit, getRepoInfo } from '../server/git.ts';
 import { loadWorkflows, newerCatalogWorkflow } from './load.ts';
-import type { QueuedMessage, RunRecord, RunStore, StepState } from '../runs/store.ts';
+import type { QueuedMessage, RunRecord, RunStore, SessionCloseStall, StepState } from '../runs/store.ts';
 import { switchedWorkflowAgent, taskAgentSelection, workflowAgentSwitch } from '../runs/agent-selection.ts';
 import { GLOBAL_INSTRUCTIONS_HEADING, LEGACY_GLOBAL_HEADINGS, readGlobalInstructions } from '../core/global-instructions.ts';
 import { instructionsConcernChecks, packageScriptReader, resolveCheckCommand, rewritableCheck, type CheckCommandResolution } from './check-instructions.ts';
@@ -616,6 +616,9 @@ interface ContinueRunOptions {
 
 class AgentAccountUnavailableError extends Error {}
 
+// Leave time for the manager's delayed desktop/phone notification within the five-minute window.
+const SESSION_CLOSE_STALL_MS = 4 * 60_000 + 55_000;
+
 interface ActiveRun {
   /** `instructedCheckCommand`'s answers this session; lazily created, so neither construction site has to know. */
   checkResolutions?: Map<string, CheckCommandResolution>;
@@ -643,6 +646,7 @@ interface ActiveRun {
   skillMissingReported?: boolean;
   /** Live claude session of the currently running agent step, if any. */
   session?: AgentSession;
+  sessionClose?: { session: AgentSession; timer: NodeJS.Timeout };
   /** DONE requested shutdown, but the session result may still be pending. */
   closingOnDone?: true;
   currentStepId?: string;
@@ -2028,6 +2032,7 @@ export class RunManager {
     clearInterval(this.queueWatchdog);
     clearInterval(this.retentionTimer);
     for (const [runId, state] of this.active) {
+      this.clearSessionClose(state);
       this.clearIdleTimer(state);
       this.clearMonitoringWakeTimer(state, runId);
       this.clearMonitoringLivenessTimer(state);
@@ -2120,7 +2125,7 @@ export class RunManager {
       // pump the queue. Suppress autonomous auto-continue so the pause actually holds.
       state.autonomous = false;
       this.clearIdleTimer(state);
-      state.session.end();
+      this.requestSessionClose(runId, state);
     }
   }
 
@@ -3214,6 +3219,7 @@ export class RunManager {
     // continuation (or another owner) may have claimed the same run id by the time that old
     // promise reaches finally; never let stale cleanup release the newer owner's slot.
     if (expectedState !== undefined && state !== expectedState) return;
+    if (state) this.clearSessionClose(state);
     // A Continue queued before a cancel dies with it; one posted after the cancel is the next intent.
     const queuedContinue = state && (!state.cancelled || state.continueOnDrop?.afterCancel) ? state.continueOnDrop : undefined;
     // A Continue taken in the same teardown window sends the review back, so it supersedes an accept.
@@ -6611,7 +6617,7 @@ export class RunManager {
       this.noteUserAction(runId, { type: 'lifecycle', message: 'finished by user — landing the changes' });
       return this.landWithAgent(runId, state, state.currentStepId, () => {
         state.finishRequested = true;
-        state.session?.end();
+        this.requestSessionClose(runId, state);
       }) !== undefined;
     }
     if (state?.session?.open) {
@@ -6627,7 +6633,7 @@ export class RunManager {
       if (state.askPark === 'waiting') state.askPark = 'abandoned';
       state.finishRequested = true;
       this.noteUserAction(runId, { type: 'lifecycle', message: 'session closed by user' });
-      state.session.end();
+      this.requestSessionClose(runId, state);
       return true;
     }
     const run = this.store.getRun(runId);
@@ -7825,7 +7831,8 @@ export class RunManager {
         opening.text,
       ].filter(Boolean).join('\n\n');
       const launchImages = [...openingImages, ...opening.images];
-      const started = runner.startSession(
+      let started: AgentSession | undefined;
+      started = runner.startSession(
         {
           // The Continue step is a fresh agent session on the same run — the
           // run's extra system prompt (resolved at execute time, global part refreshed above,
@@ -7867,6 +7874,7 @@ export class RunManager {
           timeoutMs: 0,
         },
         (event) => {
+          if (event.type === 'done' && started) this.clearSessionClose(state, started);
           if (event.type === 'turn-end') opening.turn();
           planUsage?.event(event);
           onEvent(event);
@@ -7885,6 +7893,7 @@ export class RunManager {
           canAskPermission: () => this.canAskPermission(state),
         },
       );
+      this.clearSessionClose(state);
       state.resumeFallback = resume ? resumeGuard : undefined;
       state.session = resume ? resumeGuard.track(started) : started;
       state.closingOnDone = undefined;
@@ -10355,7 +10364,7 @@ export class RunManager {
         const closing = state.session;
         if (!interactive && sessionOpen && !parksWorkflow && !continued && closing) {
           const autoEnd = setTimeout(() => {
-            if (closing.open) closing.end();
+            this.requestSessionClose(runId, state, closing);
           }, AUTO_END_DELAY_MS);
           autoEnd.unref?.();
         }
@@ -10479,7 +10488,8 @@ export class RunManager {
       state.reportWakesOnDrop = undefined;
       state.reportRetryOnDrop = undefined;
       state.nativeAsk = undefined;
-      const started = runner.startSession(
+      let started: AgentSession | undefined;
+      started = runner.startSession(
         {
           // Skill body, then the dispatch prompt (spec 2026-09-10-dispatch — how a task dispatches,
           // reports and asks), then the automations prompt (spec 2026-09-13-automations-from-prompt
@@ -10535,6 +10545,7 @@ export class RunManager {
           timeoutMs: interactive ? 0 : undefined,
         },
         (event) => {
+          if (event.type === 'done' && started) this.clearSessionClose(state, started);
           if (event.type === 'turn-end') opening.turn();
           planUsage?.event(event);
           onEvent(event);
@@ -10565,6 +10576,7 @@ export class RunManager {
       return started;
     };
     const attach = (started: AgentSession, resume: boolean): AgentSession => {
+      this.clearSessionClose(state);
       state.resumeFallback = resume ? resumeGuard : undefined;
       state.session = resume ? resumeGuard.track(started) : started;
       state.sessionEverOpened = true;
@@ -10633,6 +10645,7 @@ export class RunManager {
         this.waiting.delete(runId);
       }
       this.clearMonitoringWakeTimer(state, runId);
+      this.clearSessionClose(state);
       state.session = undefined;
       state.resumeFallback = undefined;
       state.closingOnDone = undefined;
@@ -11231,7 +11244,36 @@ export class RunManager {
     state.closingOnDone = true;
     this.store.appendEvent(runId, { type: 'lifecycle', message: 'goal achieved — closing session' });
     appendHandoffHeartbeat(this.dataDir, runId, 'turn complete — goal achieved, closing session');
-    state.session.end();
+    this.requestSessionClose(runId, state);
+  }
+
+  /** A graceful close is independent of turn-end and of whether the transport still accepts input. */
+  private requestSessionClose(runId: string, state: ActiveRun, session = state.session): void {
+    if (!session?.open || state.cancelled || this.active.get(runId) !== state || state.session !== session || state.sessionClose) return;
+    const id = randomUUID();
+    const isCurrent = () => this.active.get(runId) === state && state.session === session && !state.cancelled && state.sessionClose?.timer === timer;
+    const timer = setTimeout(() => {
+      if (isCurrent()) {
+        this.store.emit('session-close-stalled', { runId, id, isCurrent } satisfies SessionCloseStall);
+      }
+    }, SESSION_CLOSE_STALL_MS);
+    timer.unref?.();
+    state.sessionClose = { session, timer };
+    const ended = () => this.clearSessionClose(state, session);
+    void session.result.then(ended, ended);
+    session.end();
+  }
+
+  private clearSessionClose(state: ActiveRun, session = state.sessionClose?.session): void {
+    if (!state.sessionClose || state.sessionClose.session !== session) return;
+    clearTimeout(state.sessionClose.timer);
+    state.sessionClose = undefined;
+  }
+
+  /** The close timer handles this session's stall while it is still the live owner. */
+  isSessionClosing(runId: string): boolean {
+    const state = this.active.get(runId);
+    return Boolean(state?.sessionClose && !state.cancelled);
   }
 
   /**
@@ -11341,7 +11383,7 @@ export class RunManager {
       if (state.askPark === 'waiting') state.askPark = 'abandoned';
       const landing = this.landWithAgent(runId, state, state.currentStepId, () => {
         state.finishRequested = true;
-        state.session?.end();
+        this.requestSessionClose(runId, state);
       });
       if (!landing) return { outcome: 'busy', message: 'the task is stopping — try again in a moment' };
       return landAnswer(await landing, base, true);
@@ -11907,7 +11949,7 @@ export class RunManager {
             message: `session closed after ${Math.round(timeoutMs / 60_000)}m of inactivity`,
           });
         }
-        state.session.end();
+        this.requestSessionClose(runId, state);
       }
     }, timeoutMs);
     state.idleTimer.unref?.();

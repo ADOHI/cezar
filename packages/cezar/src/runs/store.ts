@@ -1345,6 +1345,13 @@ function lockRunIndex(dataDir: string): () => void {
   }
 }
 
+/** Live-only signal; the owner rechecks the session after the listener resolves the project id. */
+export interface SessionCloseStall {
+  runId: string;
+  id: string;
+  isCurrent: () => boolean;
+}
+
 /**
  * File-backed run store: `runs.json` index (atomic tmp+rename writes, the
  * pattern from @cezar/core's IssueStore) plus one append-only NDJSON event
