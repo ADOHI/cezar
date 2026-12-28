@@ -74,7 +74,7 @@ const server = createServer(async (req, res) => {
       const { text } = JSON.parse(body);
       const turn = ++promptCount;
       log({ kind: 'prompt', method, url, text, turn });
-      if (plan === 'drop-first' || plan === 'hold-receipt' || plan === 'hold-fallback-receipt') await gate();
+      if (plan === 'drop-first' || plan.endsWith('-receipt') || plan === 'hold-rejected-prompt') await gate();
       if (plan === 'drop-first') {
         log({ kind: 'dropped', turn });
         req.socket.destroy();
@@ -82,6 +82,7 @@ const server = createServer(async (req, res) => {
         return;
       }
       res.once('finish', () => log({ kind: 'response', turn, status: res.statusCode }));
+      if (plan === 'hold-rejected-prompt') return answer(res, 422, { error: 'Prompt rejected by fixture' });
       answer(res, 200, { data: { id: `in_${turn}`, sessionID: prompt[1], type: 'user' } });
       return;
     }

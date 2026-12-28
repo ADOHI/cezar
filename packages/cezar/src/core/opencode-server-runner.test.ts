@@ -1221,40 +1221,86 @@ describe('engine messages during native OpenCode prompts', () => {
   }, 25_000);
 
   it.each([
-    ['#question', 'Approach: Approach A', 'Approach: Approach B', 'POST /question/que_mock_1/reply'],
-    ['#permission /home/u/probe.txt', 'Always allow', 'Allow once', 'POST /permission/per_mock_1/reply'],
-  ])('does not send a queued engine message when %s arrives during ready', async (marker, reportText, answer, replyRoute) => {
+    {
+      marker: '#question',
+      queuedHumanText: 'Approach A',
+      reportText: 'Approach: Approach A',
+      answer: 'Approach: Approach B',
+      expectedReply: 'question answered {"answers":[["Approach B"]]}',
+      replyRoute: 'POST /question/que_mock_1/reply',
+    },
+    {
+      marker: '#permission /home/u/probe.txt',
+      queuedHumanText: 'Permission: Always allow',
+      reportText: 'Always allow',
+      answer: 'Allow once',
+      expectedReply: 'permission once',
+      replyRoute: 'POST /permission/per_mock_1/reply',
+    },
+  ])('isolates queued human input and a report when $marker arrives during ready', async ({
+    marker, queuedHumanText, reportText, answer, expectedReply, replyRoute,
+  }) => {
     const dir = mkdtempSync(join(tmpdir(), 'cezar-opencode-queued-input-'));
+    const prompts = join(dir, 'prompts.ndjson');
     const requests = join(dir, 'requests.log');
     const userPrompt = `${marker} #idle-while-asking`;
-    const receipts: boolean[] = [];
+    const humanReceipts: boolean[] = [];
+    const reportReceipts: boolean[] = [];
+    const answerReceipts: boolean[] = [];
     const asks: string[] = [];
+    const { events, onEvent } = record();
+    const messageRoute = 'POST /session/ses_mock_1/message';
+    const inputRequests = () => readFileSync(requests, 'utf8').split('\n').filter((line) =>
+      line === messageRoute || /^POST \/(permission|question)\//.test(line));
+    const report: ContentBlock[] = [{ type: 'text', text: reportText }];
+    const reportOptions = { userAuthored: false, onDelivery: (delivered: boolean) => reportReceipts.push(delivered) };
     const session = new OpencodeServerRunner({ bin: mockBin, timeoutMs: 10_000 }).startSession({
-      userPrompt, cwd: dir, env: { MOCK_REQUESTS_FILE: requests },
-    }, undefined, {
+      userPrompt, cwd: dir, env: { MOCK_PROMPTS_FILE: prompts, MOCK_REQUESTS_FILE: requests },
+    }, onEvent, {
       canAskPermission: () => true,
       onUiEvent: (event) => {
         if (event.type === 'ask.requested') asks.push(event.requestId);
       },
     });
     try {
-      expect(session.sendMessage([{ type: 'text', text: reportText }], {
-        userAuthored: false, onDelivery: (delivered: boolean) => receipts.push(delivered),
+      expect(session.sendMessage([{ type: 'text', text: queuedHumanText }], {
+        userAuthored: true, onDelivery: (delivered) => humanReceipts.push(delivered),
       })).toBe(true);
+      expect(session.sendMessage(report, reportOptions)).toBe(true);
+      expect(asks).toEqual([]);
       await expect.poll(() => asks, { timeout: 4_000 }).toHaveLength(1);
-      await expect.poll(() => receipts, { timeout: 4_000 }).toEqual([false]);
-      expect(session.sendMessage([{ type: 'text', text: reportText }], {
-        userAuthored: false, onDelivery: (delivered: boolean) => receipts.push(delivered),
-      })).toBe(false);
-      expect(session.sendMessage([{ type: 'text', text: answer }])).toBe(true);
-      await expect.poll(() => readFileSync(requests, 'utf8').split('\n'), { timeout: 4_000 }).toContain(replyRoute);
-      expect(readFileSync(requests, 'utf8').match(/^POST \/session\/ses_mock_1\/message$/gm)).toHaveLength(1);
+      await expect.poll(() => reportReceipts, { timeout: 4_000 }).toEqual([false]);
+      await expect.poll(() => humanReceipts, { timeout: 4_000 }).toEqual([true]);
+      expect(session.sendMessage(report, reportOptions)).toBe(false);
+      expect(inputRequests()).toEqual([messageRoute, messageRoute]);
+      expect(types(events).filter((type) => type === 'turn-end')).toHaveLength(1);
+
+      expect(session.sendMessage([{ type: 'text', text: answer }], {
+        userAuthored: true, onDelivery: (delivered) => answerReceipts.push(delivered),
+      })).toBe(true);
+      await expect.poll(() => answerReceipts, { timeout: 4_000 }).toEqual([true]);
+      await expect.poll(() => types(events).filter((type) => type === 'turn-end'), { timeout: 4_000 }).toHaveLength(2);
+      expect(events).toContainEqual({ type: 'text', text: expectedReply });
+      expect(inputRequests()).toEqual([messageRoute, messageRoute, replyRoute]);
+
+      expect(session.sendMessage(report, reportOptions)).toBe(true);
+      await expect.poll(() => reportReceipts, { timeout: 4_000 }).toEqual([false, true]);
+      await expect.poll(() => types(events).filter((type) => type === 'turn-end'), { timeout: 4_000 }).toHaveLength(3);
+      session.end();
+      await session.result;
+
+      expect(inputRequests()).toEqual([messageRoute, messageRoute, replyRoute, messageRoute]);
+      expect(readFileSync(prompts, 'utf8').trim().split('\n').map((line) => JSON.parse(line))).toEqual([
+        userPrompt, queuedHumanText, reportText,
+      ]);
+      expect(humanReceipts).toEqual([true]);
+      expect(answerReceipts).toEqual([true]);
+      expect(reportReceipts).toEqual([false, true]);
     } finally {
       session.end();
       await session.result;
       await removeTempDir(dir);
     }
-    expect(receipts).toEqual([false]);
   }, 15_000);
 });
 

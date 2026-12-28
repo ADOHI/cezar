@@ -462,7 +462,9 @@ const server = createServer((req, res) => {
           },
         });
       }, 30);
-      if (script !== 'no-idle') {
+      // A normal follow-up POST does not finish a turn still waiting on a
+      // native reply. The native reply handler emits that turn's idle.
+      if (script !== 'no-idle' && pendingQuestion === null && pendingPermissions.size === 0) {
         setTimeout(() => send({ type: 'session.idle', properties: { sessionID: SESSION_ID } }), 90);
       }
       return;
