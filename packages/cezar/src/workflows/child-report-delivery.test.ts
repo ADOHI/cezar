@@ -3,7 +3,7 @@ import { mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AgentEvent, AgentRunResult, AgentRunSpec, ContentBlock, SessionOptions } from '../core/agent-runner.ts';
+import type { AgentEvent, AgentRunResult, AgentRunSpec, AgentSession, ContentBlock, SessionOptions } from '../core/agent-runner.ts';
 import { RunStore } from '../runs/store.ts';
 import { provisionSkills } from '../skills-provision.ts';
 import { discoverSkills, type Skill } from '../skills.ts';
@@ -14,6 +14,11 @@ import type { WorkflowDef } from './types.ts';
 
 type NativePrompt = 'question' | 'permission';
 type Delivery = { text: string; userAuthored: boolean };
+type SendOptions = NonNullable<Parameters<AgentSession['sendMessage']>[1]>;
+type ReceiptAttempt = {
+  delivery: Delivery;
+  options: SendOptions | undefined;
+};
 
 const fixture = vi.hoisted(() => ({
   sessions: [] as {
@@ -24,6 +29,10 @@ const fixture = vi.hoisted(() => ({
     deliveries: Delivery[];
     nativeReplies: Delivery[];
     nativeRefusals: Delivery[];
+    pendingPosts: ReceiptAttempt[];
+    openingDelivery?: Promise<boolean>;
+    confirmOpening: (delivered: boolean) => void;
+    confirmNextPost: () => void;
     readonly nativePrompt: NativePrompt | undefined;
     refuse: (content: ContentBlock[]) => boolean;
     startTurn: () => void;
@@ -34,6 +43,7 @@ const fixture = vi.hoisted(() => ({
     closeOnDone: () => void;
     settle: () => void;
   }[],
+  backend: 'codex' as 'codex' | 'opencode',
   beforeStart: undefined as ((spec: AgentRunSpec) => void) | undefined,
   promptOnStart: undefined as ((spec: AgentRunSpec) => NativePrompt | undefined) | undefined,
   refuseOnStart: undefined as ((spec: AgentRunSpec, content: ContentBlock[]) => boolean) | undefined,
@@ -41,7 +51,7 @@ const fixture = vi.hoisted(() => ({
 
 vi.mock('../core/runner-factory.ts', () => ({
   createRunner: () => ({
-    backend: 'codex' as const,
+    backend: fixture.backend,
     startSession(spec: AgentRunSpec, emit: (event: AgentEvent) => void, options: SessionOptions) {
       fixture.beforeStart?.(spec);
       const refuseOnStart = fixture.refuseOnStart;
@@ -52,7 +62,16 @@ vi.mock('../core/runner-factory.ts', () => ({
         resolve = done;
         reject = fail;
       });
-      const end = () => { open = false; };
+      let confirmOpening = (_delivered: boolean) => {};
+      const openingDelivery = fixture.backend === 'opencode'
+        ? new Promise<boolean>((done) => { confirmOpening = done; })
+        : undefined;
+      const pendingPosts: ReceiptAttempt[] = [];
+      const end = () => {
+        open = false;
+        confirmOpening(false);
+        for (const { options } of pendingPosts.splice(0)) options?.onDelivery?.(false);
+      };
       const settle = () => {
         end();
         resolve({ text: '', tokensUsed: 0, toolCalls: [] });
@@ -66,6 +85,22 @@ vi.mock('../core/runner-factory.ts', () => ({
         deliveries: [] as Delivery[],
         nativeReplies: [] as Delivery[],
         nativeRefusals: [] as Delivery[],
+        pendingPosts,
+        openingDelivery,
+        confirmOpening,
+        confirmNextPost() {
+          // The transport releases an ordinary POST only after the opening turn.
+          const post = pendingPosts.shift();
+          if (!open || !post) throw new Error('No open follow-up POST to confirm');
+          if (nativePrompt && (!post.delivery.userAuthored || post.options?.allowNativeReply === false)) {
+            session.nativeRefusals.push(post.delivery);
+            post.options?.onDelivery?.(false);
+            return;
+          }
+          expect(nativePrompt).toBeUndefined();
+          session.deliveries.push(post.delivery);
+          post.options?.onDelivery?.(true);
+        },
         get nativePrompt() { return nativePrompt; },
         refuse: (content: ContentBlock[]) => refuseOnStart?.(spec, content) ?? false,
         startTurn: () => options.onUiEvent?.({ type: 'turn.started', turnId: 'fixture-opening-turn' }),
@@ -99,23 +134,25 @@ vi.mock('../core/runner-factory.ts', () => ({
         result,
         end,
         interrupt: settle,
-        sendMessage(content: ContentBlock[], options?: { userAuthored: boolean }) {
+        sendMessage(content: ContentBlock[], options?: SendOptions) {
           if (!open) return false;
           const userAuthored = options?.userAuthored ?? true;
           const delivery = { text: followUps([content]).join('\n'), userAuthored };
           session.attempts.push(delivery);
           if (session.refuse(content)) return false;
           if (nativePrompt) {
-            if (!userAuthored) {
+            if (!userAuthored || options?.allowNativeReply === false) {
               session.nativeRefusals.push(delivery);
               return false;
             }
             nativePrompt = undefined;
             session.nativeReplies.push(delivery);
+            options?.onDelivery?.(true);
             return true;
           }
           session.sent.push(content);
-          session.deliveries.push(delivery);
+          if (openingDelivery) pendingPosts.push({ delivery, options });
+          else session.deliveries.push(delivery);
           return true;
         },
       };
@@ -180,6 +217,7 @@ describe('settled child reports across parent sessions', { timeout: 30_000 }, ()
     vi.clearAllMocks();
     vi.mocked(discoverSkills).mockReset().mockResolvedValue([skill]);
     fixture.sessions.length = 0;
+    fixture.backend = 'codex';
     fixture.beforeStart = undefined;
     fixture.promptOnStart = undefined;
     fixture.refuseOnStart = undefined;
@@ -225,6 +263,10 @@ describe('settled child reports across parent sessions', { timeout: 30_000 }, ()
   async function opened(id: string, count = 1) {
     const session = await opening(id, count);
     session.startTurn();
+    if (session.openingDelivery) {
+      session.confirmOpening(true);
+      await session.openingDelivery;
+    }
     session.showActivity();
     return session;
   }
@@ -234,23 +276,23 @@ describe('settled child reports across parent sessions', { timeout: 30_000 }, ()
   }
 
   async function parent(def: WorkflowDef = review) {
-    const { id } = manager.startRun(def, { task: 'Review the changes', runner: 'codex' });
+    const { id } = manager.startRun(def, { task: 'Review the changes', runner: fixture.backend });
     store.updateRun(id, { dispatch: { rootRunId: id } });
     await opened(id);
     return id;
   }
 
-  async function child(parentId: string, result = reportResult) {
+  async function child(parentId: string, result = reportResult, priorReports: string[] = []) {
     const { id } = manager.startRun(work, {
       task: 'Run child fixture',
-      runner: 'codex',
+      runner: fixture.backend,
       dispatch: { rootRunId: parentId, parentRunId: parentId },
     });
     const session = await opened(id);
     expect(manager.recordReport(id, {
       status: 'done', result, evidence: [], side_effects: [], errors: [], suggestions: [],
     })).toBe(true);
-    expect(pending(parentId)).toEqual([]);
+    expect(pending(parentId).map(({ fromRunId }) => fromRunId)).toEqual(priorReports);
     return { id, session };
   }
 
@@ -544,6 +586,84 @@ describe('settled child reports across parent sessions', { timeout: 30_000 }, ()
 
     await settleChild(childRun, id);
     await answerNativePrompt(id, childRun.id, session, kind);
+  });
+
+  it.each([
+    { kind: 'question', older: 'Second', answer: 'First' },
+    { kind: 'permission', older: 'Deny', answer: 'Allow' },
+  ] as const)('delivers a fresh native $kind answer ahead of work held during automatic recovery', async ({ kind, older, answer }) => {
+    fixture.backend = 'opencode';
+    const id = await parent(work);
+    const firstReport = await child(id);
+    const laterResult = 'REPORT_DURING_NATIVE_RECOVERY';
+    const pendingOnDisk = () => {
+      store.flush();
+      return pending(id, RunStore.open(dataDir)).map(({ fromRunId }) => fromRunId);
+    };
+    const requestId = `fixture-native-${kind}`;
+    const first = sessions(id)[0]!;
+    const olderInput = { text: older, userAuthored: true };
+    const nativeReply = { text: answer, userAuthored: true };
+    const lateDelivery = { text: expect.stringContaining(laterResult), userAuthored: false };
+
+    first.closeOnDone();
+    await settleChild(firstReport, id);
+    expectPendingOnDisk(id, firstReport.id);
+    first.settle();
+    const wake = await opening(id, 2);
+    expect(wake.spec.resume).toBe(true);
+    expect(wake.spec.sessionId).toBe(first.spec.sessionId);
+    expect(wake.spec.userPrompt).toContain(reportResult);
+    expect(wake.spec.userPrompt).not.toContain(laterResult);
+    wake.startTurn();
+    const laterReport = await child(id, laterResult, [firstReport.id]);
+
+    // Use the same admission ladder as the composer while the opening POST is held.
+    const input = text(older);
+    expect(Boolean(manager.sendMessage(id, input) || manager.enqueueMessage(id, input) || manager.deferMessage(id, input))).toBe(true);
+    await settleChild(laterReport, id);
+    expect(pendingOnDisk()).toEqual([firstReport.id, laterReport.id]);
+    wake.confirmOpening(true);
+    await wake.openingDelivery;
+    expect(pendingOnDisk(), 'opening receipt without provider activity').toEqual([firstReport.id, laterReport.id]);
+
+    wake.requestNativeInput(kind);
+    expect(store.getRun(id)?.attentionRequest?.requestId).toBe(requestId);
+    expect(pendingOnDisk(), 'proof acknowledges only the opening report').toEqual([laterReport.id]);
+    expect(wake.nativeReplies).toEqual([]);
+    expect(wake.deliveries).toEqual([]);
+    assertNoReportSideEffects(id, []);
+
+    expect(manager.sendMessage(id, text(answer), { askRequestId: requestId })).toBe(true);
+    expect(wake.nativeReplies).toEqual([nativeReply]);
+    expect(wake.nativePrompt).toBeUndefined();
+    expect(wake.deliveries).toEqual([]);
+    assertNoReportSideEffects(id, [answer]);
+    wake.showActivity();
+    wake.completeTurn();
+
+    await vi.waitFor(() => expect(wake.pendingPosts[0]?.delivery).toEqual(olderInput), wait);
+    expect.soft(wake.pendingPosts[0]?.options, 'queued human stays human but cannot answer a native card').toMatchObject({
+      userAuthored: true, allowNativeReply: false, onDelivery: expect.any(Function),
+    });
+    wake.confirmNextPost();
+    wake.showActivity();
+    wake.completeTurn();
+    await vi.waitFor(() => expect(wake.pendingPosts[0]?.delivery).toEqual(lateDelivery), wait);
+    expect(wake.pendingPosts[0]?.options).toMatchObject({
+      userAuthored: false, allowNativeReply: false, onDelivery: expect.any(Function),
+    });
+    expect(pendingOnDisk()).toEqual([laterReport.id]);
+    wake.confirmNextPost();
+
+    expect(wake.deliveries).toEqual([olderInput, lateDelivery]);
+    expect(wake.nativeReplies).toEqual([nativeReply]);
+    expect(pendingOnDisk()).toEqual([]);
+    assertNoReportSideEffects(id, [answer, older]);
+    await assertNoReplay(id, wake);
+    const later = sessions(id).at(-1)!;
+    expect(later.spec.userPrompt).not.toContain(laterResult);
+    expect(later.pendingPosts).toEqual([]);
   });
 
   it.each(['ready', 'question', 'permission'] as const)('replays a synthetic report after a dead resume into a fresh session with %s input state', async (state) => {

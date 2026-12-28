@@ -678,6 +678,7 @@ interface ActiveRun {
   replayInFlight?: AgentSession;
   replayRefused?: AgentSession;
   replayWakesOnDrop?: true;
+  /** The opening POST owns queued delivery until receipt and resume proof. */
   openingReplay?: AgentSession;
   /** A receipt-capable session attempted delivery and whether it advanced the queue. */
   receiptDelivery?: { progressed: boolean };
@@ -3288,6 +3289,7 @@ export class RunManager {
     // Whatever the task started and left running (#1411) — same single terminal hook.
     this.reapLeftoverProcesses([runId], LEFTOVER_SETTLE_GRACE_MS, 'still running after the task settled');
     if (stoppedBy) this.discardHeldMessages(runId, stoppedBy);
+    if (this.resumeReplay.get(runId)?.length === 0) this.resumeReplay.delete(runId);
     // Last, so the Continue starts from exactly the state a Continue posted just after the drop would.
     if (queuedContinue) {
       const resumed = queuedContinue.deferredOpening
@@ -3308,6 +3310,13 @@ export class RunManager {
       // Each unattended successor must advance the queue before it earns another session.
       if (state.receiptDelivery.progressed && this.reopenForReports(runId)) return;
       if (!this.isActive(runId) && !this.isQueued(runId)) {
+        const replay = this.resumeReplay.get(runId);
+        // Reports alone can be recovered from their durable record on an explicit Continue.
+        // Keep the queue when it carries input whose order relative to those reports matters.
+        if (replay?.every((message) => {
+          const report = 'report' in message ? message.report : undefined;
+          return report && pendingReports.some((pending) => sameReport(pending, report));
+        })) this.resumeReplay.delete(runId);
         this.store.appendEvent(runId, {
           type: 'lifecycle',
           message: 'queued follow-ups could not be delivered automatically — still pending for the next Continue',
@@ -3614,7 +3623,7 @@ export class RunManager {
     user?: { content: ContentBlock[]; accept: () => void },
   ) {
     const replay = this.resumeReplay.get(runId) ?? [];
-    const pending = openingReceipts && replay.length ? [] : (this.dispatchOf(runId)?.pendingReports ?? [])
+    const pending = openingReceipts ? [] : (this.dispatchOf(runId)?.pendingReports ?? [])
       .filter((entry) => !replay.some((message) => 'report' in message && message.report && sameReport(entry, message.report)));
     // A first-turn CEZ:DONE can close OpenCode before it posts a follow-up.
     // Deliver one user input or the contiguous reports at the head in the opening POST.
@@ -3630,8 +3639,8 @@ export class RunManager {
     const count = prefix.length || (head ? 1 : 0);
     const content = user?.content ?? (head && 'content' in head && !head.report ? head.content : []);
     const lines = reports.map((entry) => this.reportText(entry));
-    const receipt = openingReceipts && (count || reports.length)
-      ? (state.receiptDelivery ??= { progressed: false }) : undefined;
+    const receipt = openingReceipts ? { progressed: false } : undefined;
+    if (receipt) state.receiptDelivery = receipt;
     let legacy = false;
     let turnSeen = false;
     let accepted = false;
@@ -3641,9 +3650,8 @@ export class RunManager {
         accepted = true;
         this.ackPendingReports(runId, reports);
         for (const acknowledge of replayAcknowledgements.splice(0)) acknowledge();
-        if (receipt && reports.length) receipt.progressed = true;
         const session = state.session;
-        if (receipt && count && session && state.openingReplay === session && this.resumeReplay.get(runId) === replay) {
+        if (receipt && session && state.openingReplay === session && this.resumeReplay.get(runId) === replay) {
           state.openingReplay = undefined;
           replay.splice(0, count);
           if (!replay.length) this.resumeReplay.delete(runId);
@@ -3664,7 +3672,7 @@ export class RunManager {
         if (legacy && !guard) accept();
       },
       attach: (session: AgentSession) => {
-        state.openingReplay = count && session.openingDelivery ? session : undefined;
+        state.openingReplay = session.openingDelivery ? session : undefined;
         if (session.openingDelivery) {
           void session.openingDelivery.then((delivered) => {
             if (!delivered || state.session !== session) return;
@@ -3731,6 +3739,29 @@ export class RunManager {
     this.deferredMessages.delete(runId);
     this.updateDeferredMarker(runId);
     if (wakeOnDrop) state.replayWakesOnDrop = true;
+  }
+
+  /** OpenCode's first POST borrows its prefix from the same queue later arrivals join. */
+  private queueOpencodeOpening(runId: string, replay: readonly ResumeMessage[] = []): ResumeReplay {
+    const queue = this.resumeReplay.get(runId) ?? [];
+    for (const message of replay) {
+      if (message.report) this.appendReplayReport(queue, message.content, message.report);
+      else if (!queue.includes(message)) queue.push(message);
+    }
+    for (const report of this.dispatchOf(runId)?.pendingReports ?? []) {
+      const text = this.reportText(report);
+      if (text) this.appendReplayReport(queue, [{ type: 'text', text }], report);
+    }
+    for (const input of this.deferredMessages.get(runId) ?? []) queue.push({ input });
+    this.resumeReplay.set(runId, queue);
+    this.deferredMessages.delete(runId);
+    this.updateDeferredMarker(runId);
+    return queue;
+  }
+
+  private appendReplayReport(queue: ResumeReplay, content: ContentBlock[], report: DispatchPendingReport): void {
+    if (queue.some((message) => 'report' in message && message.report && sameReport(message.report, report))) return;
+    queue.push({ content, options: { userAuthored: false }, report });
   }
 
   private appendReplayInput(runId: string, queue: ResumeReplay, input: PastedContent[]): void {
@@ -6200,7 +6231,11 @@ export class RunManager {
       && (state.closingOnDone || sessionGap || liveBacklog);
     const switching = (state?.switchingAgent || this.cancelledStarting.has(runId)) && this.store.getRun(runId)?.status === 'queued';
     if (!startingUp && !canDefer && !switching) return false;
-    this.setDeferred(runId, [...(pending ?? []), content]);
+    if (state?.receiptDelivery && state.sessionBackend === 'opencode' && canDefer) {
+      this.appendReplayInput(runId, this.queueOpencodeOpening(runId), content);
+    } else {
+      this.setDeferred(runId, [...(pending ?? []), content]);
+    }
     // Accepted is the reply's moment; the later flush must not count it twice.
     if (!options.replyNoted && (options.userReply || options.askRequestId)) this.noteAskReply(runId, messageText(content), options.askRequestId);
     return true;
@@ -6237,6 +6272,9 @@ export class RunManager {
   sendMessage(runId: string, content: PastedContent[], options: SendMessageOptions = {}): boolean {
     // The caller's delivery ladder defers this behind the messages already accepted.
     const state = this.active.get(runId);
+    if (state?.openingReplay?.open && !state.nativeAsk && !state.graphAnswer) {
+      return this.deferMessage(runId, content, { ...options, userReply: true });
+    }
     if (!state?.nativeAsk && !state?.graphAnswer &&
       (this.resumeReplay.has(runId) || (state?.session?.open && this.deferredMessages.has(runId)))) return false;
     return this.sendMessageNow(runId, content, options);
@@ -6350,7 +6388,7 @@ export class RunManager {
     const state = this.active.get(runId);
     const replay = this.resumeReplay.get(runId);
     if (report && replay && !state?.cancelled) {
-      replay.push({ content: contentBlocksOf(content), options: { userAuthored: false }, report });
+      this.appendReplayReport(replay, contentBlocksOf(content), report);
       if (!state) this.reopenForReports(runId);
       return true;
     }
@@ -6971,6 +7009,7 @@ export class RunManager {
     const reportWake = internal.reportWake
       ? { reportWake: { priorQueuedIds: (run.queuedMessages ?? []).map((message) => message.id) } }
       : {};
+    if (internal.reportWake && targetRunner === 'opencode') this.queueOpencodeOpening(runId);
     const replay = !agentSwitch && (!internal.reportWake || targetRunner === 'opencode') ? this.resumeReplay.get(runId) : undefined;
     const replayOpening = replay ? { replayOpening: true as const } : {};
     if (replay && !internal.engineInstruction) {
@@ -7732,8 +7771,8 @@ export class RunManager {
     const planUsage = this.planUsageTracker(runId, continueProfile.planUsageAccount);
     const launch = async (launchSessionId: string, resume: boolean, context: string | undefined, replay: readonly ResumeMessage[] = []): Promise<AgentSession> => {
       const openingReceipts = runner.backend === 'opencode';
-      this.restoreResumeMessages(runId, state, replay, !openingReceipts && !reportWake);
-      const head = openingReceipts ? this.resumeReplay.get(runId)?.[0] : undefined;
+      if (!openingReceipts) this.restoreResumeMessages(runId, state, replay, !reportWake);
+      const head = openingReceipts ? this.queueOpencodeOpening(runId, replay)[0] : undefined;
       const user = head && 'input' in head ? await this.prepareOpeningReplayUser(runId, state, head, continueBackend) : undefined;
       if (this.disposed || state.cancelled || this.active.get(runId) !== state) throw new Error('continuation ended before opening the session');
       // Preparing the head can refresh the PR checkout and its directory grant.
@@ -10394,8 +10433,8 @@ export class RunManager {
     const launch = async (launchSessionId: string, resume: boolean, prompt: string, replay: readonly ResumeMessage[] = []): Promise<AgentSession> => {
       // Snapshot after all startup awaits, including the ones between workflow steps.
       const openingReceipts = runner.backend === 'opencode';
-      this.restoreResumeMessages(runId, state, replay, !openingReceipts);
-      const head = openingReceipts ? this.resumeReplay.get(runId)?.[0] : undefined;
+      if (!openingReceipts) this.restoreResumeMessages(runId, state, replay);
+      const head = openingReceipts ? this.queueOpencodeOpening(runId, replay)[0] : undefined;
       const user = head && 'input' in head ? await this.prepareOpeningReplayUser(runId, state, head, stepBackend) : undefined;
       if (this.disposed || state.cancelled || this.active.get(runId) !== state) throw new Error('workflow ended before opening the session');
       const stepLaunch = workflowLaunchSpec(stepDef, state, { artifacts: artifactsDir(this.dataDir, runId), prCheckout: prCheckoutDir(this.dataDir, runId) });

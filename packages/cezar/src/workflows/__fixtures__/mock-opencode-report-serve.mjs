@@ -29,8 +29,8 @@ function answer(res, status, body) {
   res.end(JSON.stringify(body));
 }
 
-async function gate() {
-  while (!existsSync(join('.git', `opencode-release-${plan}`))) await sleep(15);
+async function gate(key = plan) {
+  while (!existsSync(join('.git', `opencode-release-${key}`))) await sleep(15);
 }
 
 function finishTurn(sessionID, turn) {
@@ -59,7 +59,9 @@ const server = createServer(async (req, res) => {
       const status = plan === 'missing' || plan === 'hold-missing' ? 404 : 200;
       log({ kind: 'reopen', method, url, status });
       if (plan === 'hold-missing') await gate();
-      res.once('finish', () => log({ kind: 'reopen-response', status }));
+      // A 404 lets the runner terminate this process immediately. Journal the
+      // released response before writing it, while we still own the process.
+      log({ kind: 'reopen-response', status });
       return answer(res, status, { data: { ...session, id: url.split('/').at(-1) } });
     }
     if (method === 'POST' && url === '/api/session') {
@@ -74,7 +76,8 @@ const server = createServer(async (req, res) => {
       const { text } = JSON.parse(body);
       const turn = ++promptCount;
       log({ kind: 'prompt', method, url, text, turn });
-      if (plan === 'drop-first' || plan.endsWith('-receipt') || plan === 'hold-rejected-prompt') await gate();
+      if (plan === 'hold-sequenced-receipt') await gate(`receipt-${instance}-${turn}`);
+      else if (plan === 'drop-first' || plan.endsWith('-receipt') || plan === 'hold-rejected-prompt') await gate();
       if (plan === 'drop-first') {
         log({ kind: 'dropped', turn });
         req.socket.destroy();

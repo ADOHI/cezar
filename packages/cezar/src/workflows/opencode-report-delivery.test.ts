@@ -21,6 +21,8 @@ const LATE_REPORT = 'REPORT_DELIVERY_LATE';
 const WAKE_REPORT = 'REPORT_DELIVERY_WAKE';
 const HUMAN_A = 'HUMAN_REPLAY_A';
 const HUMAN_B = 'HUMAN_REPLAY_B';
+const HUMAN_DURING_WAKE = 'HUMAN_DURING_WAKE';
+const SEQUENCED_RECEIPT = 'hold-sequenced-receipt';
 const GOAL_CLOSING = 'goal achieved — closing session';
 const POLL = { timeout: 5_000, interval: 20 };
 const STARTUP = { ...POLL, timeout: 8_000 };
@@ -135,6 +137,51 @@ describe('OpenCode dispatch report delivery over HTTP', () => {
     return store.readEvents(runId).filter((event) => event.type === 'user-message').map((event) => event.text);
   }
 
+  function say(runId: string, text: string): 'sent' | 'queued' | 'deferred' | 'refused' {
+    const content = [{ type: 'text' as const, text }];
+    if (manager.sendMessage(runId, content)) return 'sent';
+    if (manager.enqueueMessage(runId, content)) return 'queued';
+    return manager.deferMessage(runId, content, { userReply: true }) ? 'deferred' : 'refused';
+  }
+
+  function deferredCount(runId: string): number {
+    const file = join(root, '.ai', 'cezar', 'runs', `${runId}.deferred-messages`);
+    return existsSync(file) ? Number(readFileSync(file, 'utf8')) : 0;
+  }
+
+  function reportOnFirstClose(runId: string, humanFirst = false): void {
+    const onEvent = ({ runId: eventRunId, event }: { runId: string; event: RunEvent }) => {
+      if (eventRunId !== runId || event.type !== 'lifecycle' || event.message !== GOAL_CLOSING) return;
+      store.off('event', onEvent);
+      if (humanFirst) expect(say(runId, HUMAN_A)).not.toBe('refused');
+      deliverReports(runId, [REPORTS[0]!]);
+    };
+    store.on('event', onEvent);
+  }
+
+  function recoveryPrompts() {
+    return events().filter((event) => event.kind === 'prompt').filter(({ instance }) => instance > 1);
+  }
+
+  async function confirmPrompt({ instance, turn }: { instance: number; turn: number }): Promise<void> {
+    expect(receipts(instance)).not.toContainEqual(expect.objectContaining({ turn }));
+    release(`receipt-${instance}-${turn}`);
+    await expect.poll(() => receipts(instance), POLL).toContainEqual({ turn, status: 200 });
+  }
+
+  async function verifyNoExtraWake(runId: string, sessionCap: number): Promise<void> {
+    await expect.poll(() => manager.isActive(runId), POLL).toBe(false);
+    const journal = events();
+    await sleep(500);
+    expect(manager.isActive(runId)).toBe(false);
+    expect(events()).toEqual(journal);
+    expect(store.getRun(runId)?.status).toBe('done');
+    expect(journal.filter(({ kind }) => kind === 'unexpected')).toEqual([]);
+    const boots = journal.filter(({ kind }) => kind === 'boot');
+    expect(boots.length).toBeLessThanOrEqual(sessionCap);
+    for (const { instance } of boots) await exited(instance);
+  }
+
   async function exited(instance: number): Promise<void> {
     const boot = events(instance).find((event) => event.kind === 'boot');
     expect(boot).toBeDefined();
@@ -242,7 +289,9 @@ describe('OpenCode dispatch report delivery over HTTP', () => {
     expect(durableReports(runId)).toEqual([REPORTS[0]]);
     expect(events(2).filter(({ kind }) => kind === 'reopen-response')).toEqual([]);
     expect(prompts(2)).toEqual([]);
-    expect(transcript(runId)).toEqual([HOLD_INSTRUCTION, HUMAN_A]);
+    // The held reopen has not posted A. Until a receipt arrives it is queued.
+    expect(transcript(runId)).toEqual([HOLD_INSTRUCTION]);
+    expect(deferredCount(runId)).toBe(1);
 
     const continueDuringClose = vi.fn(() => manager.continueRun(runId, { text: HUMAN_B }));
     const onEvent = ({ runId: eventRunId, event }: { runId: string; event: RunEvent }) => {
@@ -271,6 +320,7 @@ describe('OpenCode dispatch report delivery over HTTP', () => {
     await sleep(500);
     expect(wireOrder()).toEqual([HUMAN_A, REPORTS[0], HUMAN_B]);
     expect(durableReports(runId)).toEqual([]);
+    expect(deferredCount(runId)).toBe(0);
     expect(transcript(runId)).toEqual([HOLD_INSTRUCTION, HUMAN_A, HUMAN_B]);
     expect(store.readEvents(runId).filter((event) => event.type === 'note' && String(event.message).startsWith('report received from task')))
       .toHaveLength(1);
@@ -282,6 +332,109 @@ describe('OpenCode dispatch report delivery over HTTP', () => {
       expect(receipts(instance)).toEqual([{ turn: 1, status: 200 }]);
       await exited(instance);
     }
+  }, 30_000);
+
+  it.each([
+    { arrival: 'report then report', order: REPORTS },
+    { arrival: 'human then report then report', order: [HUMAN_A, ...REPORTS] },
+    { arrival: 'report then human then report', order: [REPORTS[0]!, HUMAN_A, REPORTS[1]!] },
+  ])('automatic wake 404 keeps FIFO for $arrival', async ({ order }) => {
+    // One original session, one failed reopen, and up to one fresh or reopened
+    // session per input. Allow one marker-free fallback prompt before delivery.
+    const promptCap = order.length + 1;
+    const sessionCap = 2 + promptCap;
+    setup(['done', 'hold-missing', ...Array<string>(promptCap).fill(SEQUENCED_RECEIPT)]);
+    const runId = start();
+    reportOnFirstClose(runId, order[0] === HUMAN_A);
+    await expect.poll(() => events(2).find(({ kind }) => kind === 'reopen'), STARTUP).toMatchObject({
+      method: 'GET', url: '/api/session/ses_reports_1', status: 404,
+    });
+    expect(receipts(1)).toEqual([{ turn: 1, status: 200 }]);
+    expect(durableReports(runId)).toEqual([REPORTS[0]]);
+    if (order[1] === HUMAN_A) expect(say(runId, HUMAN_A)).not.toBe('refused');
+    deliverReports(runId, [REPORTS[1]!]);
+    expect(durableReports(runId)).toEqual(REPORTS);
+    expect(events(2).filter(({ kind }) => kind === 'reopen-response')).toEqual([]);
+    expect(recoveryPrompts()).toEqual([]);
+    release('hold-missing');
+    await exited(2);
+    expect(events(2).filter(({ kind }) => kind === 'reopen-response')).toMatchObject([{ status: 404 }]);
+
+    const confirmed = new Set<string>();
+    for (let index = 0; index < promptCap; index++) {
+      const prompt = await vi.waitFor(() => {
+        const next = recoveryPrompts()[index];
+        if (next || !manager.isActive(runId)) return next;
+        throw new Error(`Waiting for recovery prompt ${index + 1}`);
+      }, STARTUP);
+      if (!prompt) break;
+      expect(prompt.method).toBe('POST');
+      expect.soft(durableReports(runId), `pending reports before POST ${prompt.instance}/${prompt.turn} gets 2xx`)
+        .toEqual(REPORTS.filter((report) => !confirmed.has(report)));
+      await confirmPrompt(prompt);
+      for (const marker of reportMarkers(prompt.text)) confirmed.add(marker);
+    }
+
+    await verifyNoExtraWake(runId, sessionCap);
+    const wire = recoveryPrompts();
+    expect(wire.length).toBeLessThanOrEqual(promptCap);
+    expect.soft(wire.flatMap(({ text }) => text.match(/HUMAN_REPLAY_A|REPORT_DELIVERY_(?:FIRST|SECOND)/g) ?? []),
+      'HTTP prompt payloads must carry every accepted input once in arrival order').toEqual(order);
+    expect(durableReports(runId)).toEqual([]);
+    expect(transcript(runId)).toEqual(order.filter((item) => item === HUMAN_A));
+    expect(store.readEvents(runId).filter((event) => event.type === 'note' && String(event.message).startsWith('report received from task')))
+      .toHaveLength(2);
+  }, 30_000);
+
+  it('retransmits a human say accepted during an ordinary automatic wake opening POST', async () => {
+    setup(['done', SEQUENCED_RECEIPT, SEQUENCED_RECEIPT]);
+    const runId = start();
+    reportOnFirstClose(runId);
+    await expect.poll(() => prompts(2).length, STARTUP).toBe(1);
+    expect(events(2).filter(({ kind }) => kind === 'reopen-response')).toMatchObject([{ status: 200 }]);
+    expect(reportMarkers(prompts(2)[0]!.text)).toEqual([REPORTS[0]]);
+    expect(receipts(2)).toEqual([]);
+    expect(durableReports(runId)).toEqual([REPORTS[0]]);
+    expect(transcript(runId)).toEqual([]);
+
+    const admission = say(runId, HUMAN_DURING_WAKE);
+    expect(admission).not.toBe('refused');
+    expect.soft(deferredCount(runId), `human pending marker after say via ${admission}, before POST receipt`).toBe(1);
+    expect(durableReports(runId)).toEqual([REPORTS[0]]);
+    expect(recoveryPrompts()).toHaveLength(1);
+    await confirmPrompt(prompts(2)[0]!);
+    await settled(runId, 2, 2);
+
+    const retry = await vi.waitFor(() => {
+      const next = prompts(3)[0];
+      if (next || !manager.isActive(runId)) return next;
+      throw new Error('Waiting for the human-only retransmission');
+    }, STARTUP);
+    if (retry) {
+      expect.soft(deferredCount(runId), 'human pending marker before retransmission receipt').toBe(1);
+      expect(durableReports(runId)).toEqual([]);
+      await confirmPrompt(retry);
+      await settled(runId, 3, 3);
+    }
+    await verifyNoExtraWake(runId, 3);
+    const timeline = store.readEvents(runId);
+    const undelivered = timeline.filter((event) => event.type === 'lifecycle' &&
+      /could not be delivered|still pending for the next Continue/.test(String(event.message)));
+    const wire = recoveryPrompts().flatMap(({ text }) =>
+      text.match(/HUMAN_DURING_WAKE|REPORT_DELIVERY_(?:FIRST|SECOND)/g) ?? []);
+    expect.soft(wire.includes(HUMAN_DURING_WAKE) || undelivered.length > 0,
+      `say returned ${admission}; accepted human input needs a prompt POST or an explicit undelivered notice`).toBe(true);
+    expect.soft(wire, 'the healthy successor must POST the human input once after the opening report').toEqual([REPORTS[0], HUMAN_DURING_WAKE]);
+    expect(undelivered).toEqual([]);
+    expect(durableReports(runId)).toEqual([]);
+    expect(deferredCount(runId)).toBe(0);
+    expect(transcript(runId)).toEqual([HUMAN_DURING_WAKE]);
+    const reportNote = timeline.findIndex((event) => event.type === 'note' && String(event.message).startsWith('report received from task'));
+    expect(reportNote).toBeGreaterThan(-1);
+    expect(timeline.findIndex((event) => event.type === 'user-message')).toBeGreaterThan(reportNote);
+    expect(recoveryPrompts().map(({ instance, turn }) => ({ instance, turn }))).toEqual([
+      { instance: 2, turn: 1 }, { instance: 3, turn: 1 },
+    ]);
   }, 30_000);
 
   it.each([
