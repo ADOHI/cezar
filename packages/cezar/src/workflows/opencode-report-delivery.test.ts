@@ -17,6 +17,7 @@ const HOLD_INSTRUCTION = 'Close this fallback turn';
 const RETRY_INSTRUCTION = 'Continue after the undelivered reports';
 const LATER_INSTRUCTION = 'Check once more after delivery';
 const REPORTS = ['REPORT_DELIVERY_FIRST', 'REPORT_DELIVERY_SECOND'];
+const LATE_REPORT = 'REPORT_DELIVERY_LATE';
 const POLL = { timeout: 5_000, interval: 20 };
 const STARTUP = { ...POLL, timeout: 8_000 };
 const SHUTDOWN = { ...POLL, timeout: 3_500 };
@@ -33,7 +34,7 @@ type MockEvent = { instance: number } & (
 );
 
 function reportMarkers(text: string): string[] {
-  return text.match(/REPORT_DELIVERY_(?:FIRST|SECOND)/g) ?? [];
+  return text.match(/REPORT_DELIVERY_(?:FIRST|SECOND|LATE)/g) ?? [];
 }
 
 function pendingReport(result: string): DispatchPendingReport {
@@ -116,8 +117,8 @@ describe('OpenCode dispatch report delivery over HTTP', () => {
     return run?.dispatch?.pendingReports?.map((entry) => entry.report.result) ?? [];
   }
 
-  function deliverReports(runId: string): void {
-    for (const entry of REPORTS.map(pendingReport)) {
+  function deliverReports(runId: string, results = REPORTS): void {
+    for (const entry of results.map(pendingReport)) {
       store.createRun({ id: entry.fromRunId, title: entry.title, workflow: 'quick-task', task: 'child', steps: [] });
       store.updateRun(entry.fromRunId, {
         status: 'done', dispatch: { rootRunId: runId, parentRunId: runId, report: entry.report },
@@ -221,7 +222,10 @@ describe('OpenCode dispatch report delivery over HTTP', () => {
     await retryAndVerify(runId, 4, 2, [HOLD_INSTRUCTION]);
   }, 30_000);
 
-  it('automatically delivers reports received before the missing-session 404 despite first-turn CEZ:DONE', async () => {
+  it.each([
+    { scenario: 'automatically delivers reports received before the missing-session 404 despite first-turn CEZ:DONE', lateReport: undefined },
+    { scenario: 'delivers reports across the fallback and one automatic wake that both end on first-turn CEZ:DONE', lateReport: LATE_REPORT },
+  ])('$scenario', async ({ lateReport }) => {
     // Allow only the initial session, failed reopen, fallback and one automatic wake.
     setup(['done', 'hold-missing', 'hold-fallback-receipt', 'hold-receipt']);
     const runId = start();
@@ -248,22 +252,30 @@ describe('OpenCode dispatch report delivery over HTTP', () => {
     expect(prompts(3)[0]).toMatchObject({ method: 'POST', url: '/api/session/ses_reports_3/prompt', turn: 1 });
     expect(prompts(3)[0]!.text).toContain(HOLD_INSTRUCTION);
     const fallbackMarkers = reportMarkers(prompts(3)[0]!.text);
+    const allReports = lateReport ? [...REPORTS, lateReport] : REPORTS;
+    if (lateReport) {
+      expect.soft(fallbackMarkers, 'the fallback opening POST carries the pre-404 reports in FIFO order').toEqual(REPORTS);
+      deliverReports(runId, [lateReport]);
+      expect(events(4)).toEqual([]);
+    }
     expect(receipts(3)).toEqual([]);
-    expect(durableReports(runId)).toEqual(REPORTS);
+    expect(durableReports(runId)).toEqual(allReports);
+    expect(transcript(runId)).toEqual([HOLD_INSTRUCTION]);
     release('hold-fallback-receipt');
     await settled(runId, 3, 2);
     expect(receipts(3)).toEqual([{ turn: 1, status: 200 }]);
 
     let lastInstance = 3;
-    if (fallbackMarkers.length === 0) {
-      expect(durableReports(runId)).toEqual(REPORTS);
+    if (lateReport || fallbackMarkers.length === 0) {
+      const wakeReports = lateReport ? [lateReport] : REPORTS;
+      expect.soft(durableReports(runId), 'the fallback receipt leaves the undelivered reports durable').toEqual(wakeReports);
       await expect.poll(() => prompts(4).length, {
         ...STARTUP, message: 'the undelivered reports must trigger an automatic wake',
       }).toBe(1);
       expect(prompts(4)[0]).toMatchObject({ method: 'POST', turn: 1 });
       expect(receipts(4)).toEqual([]);
-      expect(durableReports(runId)).toEqual(REPORTS);
-      expect(reportMarkers(prompts(4)[0]!.text), 'the automatic wake must include both reports in its opening POST').toEqual(REPORTS);
+      expect.soft(durableReports(runId), 'the wake POST leaves its reports durable until its own receipt').toEqual(wakeReports);
+      expect.soft(reportMarkers(prompts(4)[0]!.text), 'the automatic wake opening POST carries the remaining reports').toEqual(wakeReports);
       release('hold-receipt');
       await settled(runId, 4, 3);
       expect(receipts(4)).toEqual([{ turn: 1, status: 200 }]);
@@ -279,10 +291,10 @@ describe('OpenCode dispatch report delivery over HTTP', () => {
     expect(transcript(runId)).toEqual([HOLD_INSTRUCTION]);
     expect(events().filter(({ kind }) => kind === 'boot').map(({ instance }) => instance))
       .toEqual(lastInstance === 3 ? [1, 2, 3] : [1, 2, 3, 4]);
-    const recoveryPrompts = events().filter((event) => event.kind === 'prompt' && event.instance >= 3);
+    const recoveryPrompts = events().filter((event) => event.kind === 'prompt').filter((event) => event.instance >= 3);
     expect(recoveryPrompts.map(({ instance, turn }) => ({ instance, turn })))
       .toEqual(lastInstance === 3 ? [{ instance: 3, turn: 1 }] : [{ instance: 3, turn: 1 }, { instance: 4, turn: 1 }]);
-    expect(recoveryPrompts.flatMap(({ text }) => reportMarkers(text))).toEqual(REPORTS);
+    expect(recoveryPrompts.flatMap(({ text }) => reportMarkers(text))).toEqual(allReports);
     expect(store.readEvents(runId).filter((event) => event.type === 'lifecycle' && event.message === 'goal achieved — closing session'))
       .toHaveLength(lastInstance - 1);
     expect(events().filter(({ kind }) => kind === 'unexpected')).toEqual([]);
