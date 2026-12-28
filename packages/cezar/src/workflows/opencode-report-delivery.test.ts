@@ -402,6 +402,9 @@ describe('OpenCode dispatch report delivery over HTTP', () => {
     expect(manager.isActive(runId)).toBe(false);
     expect(store.getRun(runId)?.status).toBe('failed');
     expect(durableReports(runId)).toEqual(REPORTS);
+    expect(store.readEvents(runId).filter((event) =>
+      event.type === 'lifecycle' && String(event.message).includes('still pending for the next Continue'),
+    )).toHaveLength(1);
     expect(transcript(runId)).toEqual([]);
     expect(events().filter(({ kind }) => kind === 'boot').map(({ instance }) => instance)).toEqual([1, 2]);
     expect(prompts(2)).toHaveLength(1);

@@ -82,7 +82,11 @@ interface AgentSession {
   result: Promise<AgentRunResult>;   // resolves when the process exits
   readonly openingDelivery?: Promise<boolean>;
   readonly pid?: number;             // root of the run's process tree (resource telemetry, #348)
-  sendMessage(content: ContentBlock[], options?: { userAuthored: boolean; onDelivery?: (delivered: boolean) => void }): boolean;
+  sendMessage(content: ContentBlock[], options?: {
+    userAuthored: boolean;
+    allowNativeReply?: boolean;
+    onDelivery?: (delivered: boolean) => void;
+  }): boolean;
   end(): void;                       // graceful: end input, SIGTERM→SIGKILL watchdog
   interrupt(): void;                 // hard stop (cancel)
   readonly open: boolean;
@@ -95,6 +99,14 @@ Codex `requestUserInput` or an OpenCode question or permission prompt is waiting
 for a human, the runner returns `false` for engine messages without consuming
 the prompt or sending a reply. A closed session also returns `false`. The caller
 can retry an unaccepted message when delivery is safe.
+
+For replayed human input on OpenCode, pass
+`{ userAuthored: true, allowNativeReply: false }`. This preserves human
+authorship and makes the message ineligible to answer a native question or
+permission. An active card causes synchronous rejection. If the card appears
+while the message queues behind the opening turn, OpenCode reports
+`onDelivery(false)` and leaves the card pending. Engine messages are ineligible
+even with `allowNativeReply: true`.
 
 Only OpenCode exposes `openingDelivery`. It resolves to whether the opening
 prompt POST succeeded. On this session, `sendMessage` returning `true` means

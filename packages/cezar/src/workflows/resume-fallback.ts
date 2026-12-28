@@ -17,7 +17,8 @@ const HELD_UI_EVENTS = new Set<UiEvent['type']>([
 type MessageOptions = Pick<NonNullable<Parameters<AgentSession['sendMessage']>[1]>, 'userAuthored'>;
 export type ResumeMessage = { content: ContentBlock[]; options?: MessageOptions; report?: DispatchPendingReport };
 
-/** Legacy runners confirm on admission. OpenCode confirms when its POST succeeds. */
+/** Reports and queued inputs predate any native prompt. Only a fresh human
+ *  send can reply. Legacy runners confirm on admission, OpenCode on POST. */
 export function sendWithDelivery(
   session: AgentSession,
   message: ResumeMessage,
@@ -25,7 +26,11 @@ export function sendWithDelivery(
   send = session.sendMessage.bind(session),
 ): boolean {
   if (session.openingDelivery) {
-    return send(message.content, { userAuthored: true, ...message.options, onDelivery: settle });
+    return send(message.content, {
+      userAuthored: message.options?.userAuthored !== false,
+      allowNativeReply: false,
+      onDelivery: settle,
+    });
   }
   const admitted = send(message.content, message.options);
   if (admitted) settle(true);

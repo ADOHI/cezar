@@ -335,10 +335,14 @@ class OpencodeSession implements AgentSession {
     return this.child.pid;
   }
 
-  sendMessage(content: ContentBlock[], options?: { userAuthored: boolean; onDelivery?: (delivered: boolean) => void }): boolean {
+  sendMessage(content: ContentBlock[], options?: {
+    userAuthored: boolean;
+    allowNativeReply?: boolean;
+    onDelivery?: (delivered: boolean) => void;
+  }): boolean {
     if (!this.serverOpen) return false;
-    const engineMessage = options?.userAuthored === false;
-    if (engineMessage && this.hasPendingNativePrompt()) return false;
+    const canReplyToNative = options?.userAuthored !== false && options?.allowNativeReply !== false;
+    if (!canReplyToNative && this.hasPendingNativePrompt()) return false;
     const text = textOf(content);
     if (!text) return false;
     if (this.autoEndTimer) {
@@ -366,7 +370,7 @@ class OpencodeSession implements AgentSession {
       .then(() => {
         // A native prompt can arrive while this message waits behind the opening turn.
         // Leave it for a human who responds after seeing the card.
-        if (!this.serverOpen || (engineMessage && this.hasPendingNativePrompt())) {
+        if (!this.serverOpen || (!canReplyToNative && this.hasPendingNativePrompt())) {
           confirm?.(false);
           return;
         }

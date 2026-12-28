@@ -332,12 +332,17 @@ export interface AgentSession {
    *  failed before a pid existed. Feeds live resource telemetry (#348). */
   readonly pid?: number;
   /** Admit a message to the live session. Omitted options allow human answers.
-   *  False if the session is closed or a native prompt is waiting for a human
-   *  and the caller passes `{ userAuthored: false }`. In either case the message
-   *  is unaccepted and no callback runs. On confirmation-capable sessions, true
+   *  False if the session is closed or a native prompt is waiting and the message
+   *  is ineligible to answer. Engine messages are always ineligible. OpenCode
+   *  callers can also opt human messages out with `allowNativeReply: false`.
+   *  Synchronous rejection skips the callback. On confirmation-capable sessions, true
    *  means queued, and onDelivery reports once whether the prompt or native
    *  reply was confirmed. Failure or closure before confirmation reports false. */
-  sendMessage(content: ContentBlock[], options?: { userAuthored: boolean; onDelivery?: (delivered: boolean) => void }): boolean;
+  sendMessage(content: ContentBlock[], options?: {
+    userAuthored: boolean;
+    allowNativeReply?: boolean;
+    onDelivery?: (delivered: boolean) => void;
+  }): boolean;
   /** Graceful close: end input, then a SIGTERM→SIGKILL watchdog. */
   end(): void;
   /** Hard stop (used by cancel). */

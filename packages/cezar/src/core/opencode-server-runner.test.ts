@@ -1155,7 +1155,7 @@ describe('a session.status retry the turn cannot outwait', () => {
   }, 30_000);
 });
 
-describe('engine messages during native OpenCode prompts', () => {
+describe('native OpenCode input isolation', () => {
   const mockBin = fileURLToPath(new URL('./__fixtures__/opencode/mock-opencode-serve.mjs', import.meta.url));
 
   it.each([
@@ -1179,7 +1179,7 @@ describe('engine messages during native OpenCode prompts', () => {
       expected: 'permission once',
       replyRoute: 'POST /permission/per_mock_1/reply',
     },
-  ])('defers an engine message at a native OpenCode $kind', async ({ prompt, requestId, reportText, answer, options, expected, replyRoute }) => {
+  ])('defers engine and replayed human input at a native OpenCode $kind', async ({ prompt, requestId, reportText, answer, options, expected, replyRoute }) => {
     const dir = mkdtempSync(join(tmpdir(), 'cezar-opencode-native-input-'));
     const prompts = join(dir, 'prompts.ndjson');
     const requests = join(dir, 'requests.log');
@@ -1199,14 +1199,19 @@ describe('engine messages during native OpenCode prompts', () => {
     const settled = session.result.catch(() => undefined);
     try {
       await expect.poll(() => asks, { timeout: 5_000 }).toEqual([requestId]);
-      expect(session.sendMessage(report, { userAuthored: false })).toBe(false);
+      const onReplayDelivery = vi.fn();
+      const replayOptions = { userAuthored: true, allowNativeReply: false, onDelivery: onReplayDelivery };
+      expect(session.sendMessage(report, { userAuthored: false, allowNativeReply: true })).toBe(false);
+      expect(session.sendMessage(report, replayOptions)).toBe(false);
+      expect(onReplayDelivery).not.toHaveBeenCalled();
       const content: ContentBlock[] = [{ type: 'text', text: answer }];
       const accepted = options ? session.sendMessage(content, options) : session.sendMessage(content);
       expect(accepted).toBe(true);
       await expect.poll(() => events.filter((event) => event.type === 'turn-end').length, { timeout: 5_000 }).toBe(1);
       expect(events).toContainEqual({ type: 'text', text: expected });
-      expect(session.sendMessage(report, { userAuthored: false })).toBe(true);
+      expect(session.sendMessage(report, replayOptions)).toBe(true);
       await expect.poll(() => events.filter((event) => event.type === 'turn-end').length, { timeout: 5_000 }).toBe(2);
+      await expect.poll(() => onReplayDelivery.mock.calls, { timeout: 5_000 }).toEqual([[true]]);
       session.end();
       await session.result;
 
@@ -1237,7 +1242,7 @@ describe('engine messages during native OpenCode prompts', () => {
       expectedReply: 'permission once',
       replyRoute: 'POST /permission/per_mock_1/reply',
     },
-  ])('isolates queued human input and a report when $marker arrives during ready', async ({
+  ])('isolates queued fresh and replayed human input and a report when $marker arrives during ready', async ({
     marker, queuedHumanText, reportText, answer, expectedReply, replyRoute,
   }) => {
     const dir = mkdtempSync(join(tmpdir(), 'cezar-opencode-queued-input-'));
@@ -1245,6 +1250,7 @@ describe('engine messages during native OpenCode prompts', () => {
     const requests = join(dir, 'requests.log');
     const userPrompt = `${marker} #idle-while-asking`;
     const humanReceipts: boolean[] = [];
+    const replayReceipts: boolean[] = [];
     const reportReceipts: boolean[] = [];
     const answerReceipts: boolean[] = [];
     const asks: string[] = [];
@@ -1266,10 +1272,14 @@ describe('engine messages during native OpenCode prompts', () => {
       expect(session.sendMessage([{ type: 'text', text: queuedHumanText }], {
         userAuthored: true, onDelivery: (delivered) => humanReceipts.push(delivered),
       })).toBe(true);
+      expect(session.sendMessage(report, {
+        userAuthored: true, allowNativeReply: false, onDelivery: (delivered) => replayReceipts.push(delivered),
+      })).toBe(true);
       expect(session.sendMessage(report, reportOptions)).toBe(true);
       expect(asks).toEqual([]);
       await expect.poll(() => asks, { timeout: 4_000 }).toHaveLength(1);
       await expect.poll(() => reportReceipts, { timeout: 4_000 }).toEqual([false]);
+      await expect.poll(() => replayReceipts, { timeout: 4_000 }).toEqual([false]);
       await expect.poll(() => humanReceipts, { timeout: 4_000 }).toEqual([true]);
       expect(session.sendMessage(report, reportOptions)).toBe(false);
       expect(inputRequests()).toEqual([messageRoute, messageRoute]);
@@ -1294,6 +1304,7 @@ describe('engine messages during native OpenCode prompts', () => {
         userPrompt, queuedHumanText, reportText,
       ]);
       expect(humanReceipts).toEqual([true]);
+      expect(replayReceipts).toEqual([false]);
       expect(answerReceipts).toEqual([true]);
       expect(reportReceipts).toEqual([false, true]);
     } finally {

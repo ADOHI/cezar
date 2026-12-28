@@ -92,6 +92,19 @@ describe('ResumeFallback', () => {
     expect(accepted).toHaveBeenCalledTimes(1);
   });
 
+  it('preserves human authorship without treating replay as a new native reply', () => {
+    const { fallback } = guard();
+    const send = vi.fn(() => true);
+    fallback.track({ ...fakeSession(), openingDelivery: Promise.resolve(true), sendMessage: send });
+    const message = { content: text('older human input'), options: { userAuthored: true } };
+    expect(fallback.sendReplay(message, vi.fn(), vi.fn())).toBe(true);
+    expect(send).toHaveBeenCalledWith(message.content, expect.objectContaining({
+      userAuthored: true, allowNativeReply: false,
+    }));
+    fallback.hold(MISSING);
+    expect(fallback.takeFallback()).toEqual([message]);
+  });
+
   it.each(['receipt before proof', 'proof before receipt', 'failed receipt', 'missing resume'] as const)(
     'requires delivery and resume proof for a confirmation-capable report (%s)',
     (order) => {
