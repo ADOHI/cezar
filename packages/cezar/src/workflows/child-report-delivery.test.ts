@@ -12,18 +12,29 @@ import { checkoutPr } from './pr-checkout.ts';
 import { RunManager } from './run.ts';
 import type { WorkflowDef } from './types.ts';
 
+type NativePrompt = 'question' | 'permission';
+type Delivery = { text: string; userAuthored: boolean };
+
 const fixture = vi.hoisted(() => ({
   sessions: [] as {
     spec: AgentRunSpec;
     readonly open: boolean;
     sent: ContentBlock[][];
+    deliveries: Delivery[];
+    nativeReplies: Delivery[];
+    nativeRefusals: Delivery[];
+    readonly nativePrompt: NativePrompt | undefined;
     refuse: (content: ContentBlock[]) => boolean;
     startTurn: () => void;
+    showActivity: () => void;
+    completeTurn: () => void;
+    requestNativeInput: (kind: NativePrompt) => void;
     failStartup: (error: Error) => void;
     closeOnDone: () => void;
     settle: () => void;
   }[],
   beforeStart: undefined as ((spec: AgentRunSpec) => void) | undefined,
+  promptOnStart: undefined as ((spec: AgentRunSpec) => NativePrompt | undefined) | undefined,
 }));
 
 vi.mock('../core/runner-factory.ts', () => ({
@@ -43,12 +54,34 @@ vi.mock('../core/runner-factory.ts', () => ({
         end();
         resolve({ text: '', tokensUsed: 0, toolCalls: [] });
       };
+      let nativePrompt: NativePrompt | undefined;
       const session = {
         spec,
         get open() { return open; },
         sent: [] as ContentBlock[][],
+        deliveries: [] as Delivery[],
+        nativeReplies: [] as Delivery[],
+        nativeRefusals: [] as Delivery[],
+        get nativePrompt() { return nativePrompt; },
         refuse: (_content: ContentBlock[]) => false,
         startTurn: () => options.onUiEvent?.({ type: 'turn.started', turnId: 'fixture-opening-turn' }),
+        showActivity: () => {
+          if (spec.sessionId) emit({ type: 'session', sessionId: spec.sessionId });
+          emit({ type: 'text', text: 'Working on the task.' });
+        },
+        completeTurn: () => emit({ type: 'turn-end' }),
+        requestNativeInput(kind: NativePrompt) {
+          nativePrompt = kind;
+          options.onUiEvent?.({
+            type: 'ask.requested',
+            requestId: `fixture-native-${kind}`,
+            questions: [{
+              header: kind === 'question' ? 'Choice' : 'Permission',
+              question: kind === 'question' ? 'Which option should I use?' : 'May I proceed?',
+              options: kind === 'question' ? [{ label: 'First' }, { label: 'Second' }] : [{ label: 'Allow' }, { label: 'Deny' }],
+            }],
+          });
+        },
         failStartup: (error: Error) => {
           end();
           reject(error);
@@ -62,13 +95,28 @@ vi.mock('../core/runner-factory.ts', () => ({
         result,
         end,
         interrupt: settle,
-        sendMessage(content: ContentBlock[]) {
+        sendMessage(content: ContentBlock[], options?: { userAuthored: boolean }) {
           if (!open || session.refuse(content)) return false;
+          const userAuthored = options?.userAuthored ?? true;
+          const delivery = { text: followUps([content]).join('\n'), userAuthored };
+          if (nativePrompt) {
+            if (!userAuthored) {
+              session.nativeRefusals.push(delivery);
+              return false;
+            }
+            nativePrompt = undefined;
+            session.nativeReplies.push(delivery);
+            return true;
+          }
           session.sent.push(content);
+          session.deliveries.push(delivery);
           return true;
         },
       };
       fixture.sessions.push(session);
+      // A native request can be pending at the send boundary before replay.
+      const prompt = fixture.promptOnStart?.(spec);
+      if (prompt) session.requestNativeInput(prompt);
       return session;
     },
   }),
@@ -90,6 +138,7 @@ vi.mock('../skills-provision.ts', async (importOriginal) => ({
 vi.mock('./pr-checkout.ts', { spy: true });
 
 const marker = 'CHILD_REPORT_PAYLOAD_581';
+const missingSession = new Error('no rollout found for thread fixture-parent');
 const skill: Skill = {
   name: 'delivery-fixture',
   description: 'Fixture skill',
@@ -126,6 +175,7 @@ describe('settled child reports across parent sessions', { timeout: 30_000 }, ()
     vi.mocked(discoverSkills).mockReset().mockResolvedValue([skill]);
     fixture.sessions.length = 0;
     fixture.beforeStart = undefined;
+    fixture.promptOnStart = undefined;
     releaseGap = undefined;
     root = realpathSync(mkdtempSync(join(tmpdir(), 'cez-child-report-')));
     const git = (...args: string[]) => {
@@ -143,6 +193,7 @@ describe('settled child reports across parent sessions', { timeout: 30_000 }, ()
 
   afterEach(async () => {
     fixture.beforeStart = undefined;
+    fixture.promptOnStart = undefined;
     releaseGap?.();
     try {
       if (manager) await stopRuns(manager, store);
@@ -166,6 +217,7 @@ describe('settled child reports across parent sessions', { timeout: 30_000 }, ()
   async function opened(id: string, count = 1) {
     const session = await opening(id, count);
     session.startTurn();
+    session.showActivity();
     return session;
   }
 
@@ -258,6 +310,39 @@ describe('settled child reports across parent sessions', { timeout: 30_000 }, ()
     expect(next.spec.userPrompt).toContain('Later human follow-up');
     expect([next.spec.userPrompt, ...followUps(next.sent)].join('\n')).not.toContain(marker);
     expect(pending(id)).toEqual([]);
+  }
+
+  function expectSyntheticDelivery(session: Awaited<ReturnType<typeof opening>>) {
+    expect(session.deliveries.filter(({ text }) => text.includes(marker))).toEqual([
+      { text: expect.stringContaining(reportResult), userAuthored: false },
+    ]);
+  }
+
+  async function answerNativePrompt(
+    id: string,
+    childId: string,
+    session: Awaited<ReturnType<typeof opening>>,
+    kind: NativePrompt,
+    priorUserMessages: string[] = [],
+  ) {
+    const requestId = `fixture-native-${kind}`;
+    const answer = kind === 'question' ? 'First' : 'Allow';
+    expect.soft(session.nativeRefusals).toContainEqual({ text: expect.stringContaining(reportResult), userAuthored: false });
+    expect.soft(session.nativeReplies, 'the child report must not consume the native prompt').toEqual([]);
+    expect(session.nativePrompt).toBe(kind);
+    expect(store.getRun(id)?.attentionRequest?.requestId).toBe(requestId);
+    expectPendingOnDisk(id, childId);
+    assertNoReportSideEffects(id, priorUserMessages);
+
+    expect(manager.sendMessage(id, text(answer), { askRequestId: requestId })).toBe(true);
+    await vi.waitFor(() => expect(session.nativeReplies).toEqual([{ text: answer, userAuthored: true }]), wait);
+    expect(session.nativePrompt).toBeUndefined();
+    session.showActivity();
+    session.completeTurn();
+    await vi.waitFor(() => expectSyntheticDelivery(session), wait);
+    assertReportTurn(id, session, [...priorUserMessages, answer]);
+    expect(session.nativeReplies).toEqual([{ text: answer, userAuthored: true }]);
+    await assertNoReplay(id, session);
   }
 
   it('flushes a child report once when the next workflow step opens across a session gap', async () => {
@@ -381,8 +466,111 @@ describe('settled child reports across parent sessions', { timeout: 30_000 }, ()
     const retry = await opening(id, 3);
     expectPendingOnDisk(id, childRun.id);
     retry.startTurn();
+    retry.showActivity();
     assertReportTurn(id, retry, [message]);
     await assertNoReplay(id, retry);
+  });
+
+  it.each(['accepts', 'rejects'] as const)('keeps the report across a dead resume when the fresh fallback %s', async (fallback) => {
+    const id = await parent();
+    const childRun = await child(id);
+    const first = sessions(id)[0]!;
+    first.settle();
+    await inactive(id);
+
+    await settleChild(childRun, id);
+    const resumed = await opening(id, 2);
+    expect(resumed.spec.resume).toBe(true);
+    expect(resumed.spec.sessionId).toBe(first.spec.sessionId);
+    expect(resumed.spec.userPrompt).toContain(reportResult);
+    expectPendingOnDisk(id, childRun.id);
+    resumed.startTurn();
+    expectPendingOnDisk(id, childRun.id);
+    resumed.failStartup(missingSession);
+
+    const fresh = await opening(id, 3);
+    expect(fresh.spec.resume).toBe(false);
+    expect(fresh.spec.sessionId).not.toBe(resumed.spec.sessionId);
+    expect.soft(fresh.spec.userPrompt).toContain(reportResult);
+    expectPendingOnDisk(id, childRun.id);
+    assertNoReportSideEffects(id, []);
+    if (fallback === 'accepts') {
+      fresh.startTurn();
+      fresh.showActivity();
+      assertReportTurn(id, fresh);
+      await assertNoReplay(id, fresh);
+    } else {
+      fresh.failStartup(new Error('fixture fresh fallback failed to initialize'));
+      await inactive(id);
+      expect(store.getRun(id)?.error).toContain('fixture fresh fallback failed to initialize');
+      expectPendingOnDisk(id, childRun.id);
+      const message = 'Retry after the fresh fallback failed';
+      const retry = await reopen(id, message);
+      assertReportTurn(id, retry, [message]);
+      await assertNoReplay(id, retry);
+    }
+  });
+
+  it('acknowledges the opening report when a resumed turn shows actual activity', async () => {
+    const id = await parent();
+    const childRun = await child(id);
+    sessions(id)[0]!.settle();
+    await inactive(id);
+    await settleChild(childRun, id);
+
+    const resumed = await opening(id, 2);
+    expect(resumed.spec.resume).toBe(true);
+    expect(resumed.spec.userPrompt).toContain(reportResult);
+    resumed.startTurn();
+    expectPendingOnDisk(id, childRun.id);
+    resumed.showActivity();
+    assertReportTurn(id, resumed);
+    await assertNoReplay(id, resumed);
+  });
+
+  it.each(['question', 'permission'] as const)('holds a live child report while a native %s is pending', async (kind) => {
+    const id = await parent(work);
+    const session = sessions(id)[0]!;
+    const childRun = await child(id);
+    session.requestNativeInput(kind);
+
+    await settleChild(childRun, id);
+    await answerNativePrompt(id, childRun.id, session, kind);
+  });
+
+  it.each(['ready', 'question', 'permission'] as const)('replays a synthetic report after a dead resume into a fresh session with %s input state', async (state) => {
+    const id = await parent(work);
+    const first = sessions(id)[0]!;
+    const childRun = await child(id);
+    first.settle();
+    await inactive(id);
+
+    const message = 'Human instruction that starts the resume';
+    expect(manager.continueRun(id, { text: message })).toEqual({ ok: true });
+    const resumed = await opening(id, 2);
+    expect(resumed.spec.resume).toBe(true);
+    resumed.startTurn();
+    await settleChild(childRun, id);
+    expect.soft(resumed.deliveries.filter(({ text }) => text.includes(marker))).toEqual([
+      { text: expect.stringContaining(reportResult), userAuthored: false },
+    ]);
+    if (state !== 'ready') {
+      fixture.promptOnStart = (spec) => !spec.resume && spec.cwd === first.spec.cwd ? state : undefined;
+    }
+    resumed.failStartup(missingSession);
+
+    const fresh = await opening(id, 3);
+    fixture.promptOnStart = undefined;
+    expect(fresh.spec.resume).toBe(false);
+    if (state === 'ready') {
+      fresh.startTurn();
+      fresh.showActivity();
+      expectSyntheticDelivery(fresh);
+      assertReportTurn(id, fresh, [message]);
+      await assertNoReplay(id, fresh);
+    } else {
+      await answerNativePrompt(id, childRun.id, fresh, state, [message]);
+    }
   });
 
   it('prepares an actual user follow-up that selects the same skill and PR', async () => {

@@ -48,10 +48,48 @@ describe('ResumeFallback', () => {
     // The dying attempt's own turn end is held with its error, not mistaken for life.
     expect(fallback.hold({ type: 'turn-end' })).toBe(true);
     expect(fallback.hold(MISSING)).toBe(true);
-    expect(fallback.takeFallback()).toEqual([text('also update the tests')]);
+    expect(fallback.takeFallback()).toEqual([{ content: text('also update the tests') }]);
     expect(out).toEqual([]);
     // Once only: the fresh session is never a resume.
     expect(fallback.hold(RESULT_ERROR)).toBe(false);
+  });
+
+  it('holds report acknowledgements through startup bookkeeping and keeps replay provenance', () => {
+    const { fallback } = guard();
+    const raw = fakeSession();
+    const send = vi.spyOn(raw, 'sendMessage');
+    const session = fallback.track(raw);
+    const openingAccepted = vi.fn();
+    const liveAccepted = vi.fn();
+    const report = {
+      fromRunId: 'child', title: 'Child', at: new Date().toISOString(),
+      report: { status: 'done' as const, result: 'finished', evidence: [], side_effects: [], errors: [], suggestions: [] },
+    };
+    fallback.acceptWhenProven(openingAccepted);
+    expect(fallback.holdUi(TURN_STARTED)).toBe(true);
+    expect(fallback.sendReport(text('report'), report, liveAccepted)).toBe(true);
+    expect(session.sendMessage(text('human'), { userAuthored: true })).toBe(true);
+    expect(send.mock.calls).toEqual([[text('report'), { userAuthored: false }], [text('human'), { userAuthored: true }]]);
+    fallback.hold(RESULT_ERROR);
+    expect(fallback.hold({ type: 'turn-end' })).toBe(true);
+    fallback.hold(MISSING);
+    expect(fallback.takeFallback()).toEqual([
+      { content: text('report'), options: { userAuthored: false }, report },
+      { content: text('human'), options: { userAuthored: true } },
+    ]);
+    expect(openingAccepted).not.toHaveBeenCalled();
+    expect(liveAccepted).not.toHaveBeenCalled();
+  });
+
+  it('acknowledges suspended deliveries once proven alive', () => {
+    const { fallback } = guard();
+    const accepted = vi.fn();
+    fallback.acceptWhenProven(accepted);
+    fallback.holdUi(TURN_STARTED);
+    expect(accepted).not.toHaveBeenCalled();
+    fallback.holdUi(ITEM);
+    fallback.complete();
+    expect(accepted).toHaveBeenCalledTimes(1);
   });
 
   it('any other failure releases what was held, v2 first, and offers no fallback', () => {

@@ -105,6 +105,8 @@ export const dispatchSchema = z.object({
   report: dispatchReportSchema.optional(),
   /** Reports from settled children waiting for this task's next session. */
   pendingReports: z.array(dispatchPendingReportSchema).optional(),
+  /** Baseline before a report wakes a queued continuation, which may gain new user input. */
+  reportWake: z.object({ stepId: z.string(), priorQueuedIds: z.array(z.string()) }).optional(),
   /** ISO-8601 watermark: inbox files newer than this are "new" for the next digest or wake. */
   inboxSeenAt: z.string().optional(),
   /** The question this run is parked on (the Guard), cleared when an answer is delivered. */

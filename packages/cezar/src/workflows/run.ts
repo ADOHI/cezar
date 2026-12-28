@@ -29,7 +29,7 @@ import {
 } from '../core/ask.ts';
 import { askSkippedMessage, asksNamedBy, QUESTION_ALREADY_CLOSED, hasCommitsSince, openAsksBlock, openTaskAsks } from '../runs/task-asks.ts';
 import { AUTO_END_DELAY_MS, type AgentSession } from '../core/claude-cli-runner.ts';
-import { interruptAfterGrace, MISSING_SESSION_NOTE, ResumeFallback, trackFallbackOutcome } from './resume-fallback.ts';
+import { interruptAfterGrace, MISSING_SESSION_NOTE, ResumeFallback, trackFallbackOutcome, type ResumeMessage } from './resume-fallback.ts';
 import {
   loadPrivateMcp,
   PRIVATE_MCP_FILE,
@@ -628,6 +628,8 @@ interface ActiveRun {
   trackedSkills?: Set<string>;
   /** Live user messages wait in order while a requested shared skill is prepared. */
   skillMessageDelivery?: Promise<void>;
+  flushingDeferred?: boolean;
+  resumeFallback?: ResumeFallback;
   /** Identity of this async owner; stale promises must not mutate a replacement owner. */
   ownerToken: symbol;
   cancelled: boolean;
@@ -670,6 +672,7 @@ interface ActiveRun {
   continueOnDrop?: { opts: ContinueRunOptions; deferForCapacity: boolean; afterCancel?: true; deferredOpening?: true };
   /** Reports that may need a new session if this owner settles before delivery. */
   reportWakesOnDrop?: DispatchPendingReport[];
+  retryingReports?: boolean;
   monitoringWakeTimer?: NodeJS.Timeout;
   monitoringWakeIntervalMinutes?: number;
   monitoringWakeups?: number;
@@ -1659,6 +1662,7 @@ interface PersistedAttachments {
  *  repository lease. Reusing this preparation when the lease arrives prevents
  *  duplicate transcript events and duplicate attachment files. */
 interface PreparedUserMessage {
+  inputRecorded?: boolean;
   text: string;
   persisted: PersistedAttachment[];
   imageLibraryWrites: Array<() => void>;
@@ -2852,9 +2856,13 @@ export class RunManager {
       const fresh = queuedContinuation.freshContext === true;
       // RESTART_CONTINUATION_PROMPT says to pick up from the handoff, which a fresh read must not.
       const restartPrompt = fresh ? queuedContinuation.freshPrompt ?? FRESH_RESTART_PROMPT : RESTART_CONTINUATION_PROMPT;
-      const reportWake = !switched && !fresh && !reservedFallback && this.dispatchOf(run.id)?.pendingReports?.length
-        ? { priorQueuedIds: (run.queuedMessages ?? []).map((message) => message.id) }
-        : undefined;
+      const queuedReportWake = run.dispatch?.reportWake;
+      const reportWake = switched || fresh || reservedFallback ? undefined
+        : queuedReportWake?.stepId === queuedContinuation.id ? { priorQueuedIds: queuedReportWake.priorQueuedIds }
+        // Records queued before the baseline was persisted only carried the reports themselves.
+        : !queuedReportWake && this.dispatchOf(run.id)?.pendingReports?.length
+          ? { priorQueuedIds: (run.queuedMessages ?? []).map((message) => message.id) }
+          : undefined;
       this.pendingContinuations.set(run.id, {
         stepId: queuedContinuation.id,
         sessionId: !switched && !fresh && sessionStep?.sessionId && sessionBackend === backend && accountMatches ? sessionStep.sessionId : undefined,
@@ -3543,22 +3551,67 @@ export class RunManager {
   }
 
   /** Keep the snapshot durable through spawn and provider startup. */
-  private openingReports(runId: string): { block: string | undefined; accept: () => void } {
-    const pending = this.dispatchOf(runId)?.pendingReports ?? [];
-    const lines = pending.map((entry) => {
-      const child = this.store.getRun(entry.fromRunId);
-      if (!child?.dispatch) return pendingReportsBlock([entry])?.split('\n').slice(1).join('\n');
-      return childSettleReport({ ...child, title: entry.title, dispatch: { ...child.dispatch, report: entry.report } }).text;
-    });
+  private openingReports(runId: string, replay: readonly ResumeMessage[]) {
+    const pending = (this.dispatchOf(runId)?.pendingReports ?? [])
+      .filter((entry) => !replay.some(({ report }) => report && sameReport(entry, report)));
+    const lines = pending.map((entry) => this.reportText(entry));
     let accepted = false;
     return {
       block: lines.length ? ['## Reports from your dispatched tasks', ...lines].join('\n') : undefined,
       accept: () => {
-        if (accepted || !pending.length) return;
+        if (accepted) return;
         accepted = true;
         this.ackPendingReports(runId, pending);
       },
+      replayAccepted: (report: DispatchPendingReport) => {
+        if (accepted) this.ackPendingReports(runId, [report]);
+        else pending.push(report);
+      },
     };
+  }
+
+  private reportText(entry: DispatchPendingReport): string | undefined {
+    const child = this.store.getRun(entry.fromRunId);
+    if (!child?.dispatch) return pendingReportsBlock([entry])?.split('\n').slice(1).join('\n');
+    return childSettleReport({ ...child, title: entry.title, dispatch: { ...child.dispatch, report: entry.report } }).text;
+  }
+
+  /** Only reports refused by this live session are eligible here. Opening reports keep their
+   * own acceptance boundary, and a native card can still refuse this retry. */
+  private retryHeldReports(runId: string, state: ActiveRun): boolean {
+    if (!state.reportWakesOnDrop?.length || state.retryingReports || !state.session?.open || state.repoRootParked ||
+      state.cancelled || state.finishRequested || this.active.get(runId) !== state) return false;
+    const held = state.reportWakesOnDrop;
+    state.retryingReports = true;
+    try {
+      while (held.length) {
+        const report = held[0]!;
+        if (this.dispatchOf(runId)?.pendingReports?.some((entry) => sameReport(entry, report))) {
+          const text = this.reportText(report);
+          if (!text || !this.deliverMessage(runId, [{ type: 'text', text }], false, undefined, undefined, report)) return false;
+          held.shift();
+          return true;
+        }
+        held.shift();
+      }
+    } finally {
+      state.retryingReports = undefined;
+    }
+    return false;
+  }
+
+  private replayResumeMessages(
+    runId: string, state: ActiveRun, replay: readonly ResumeMessage[], acceptReport: (report: DispatchPendingReport) => void,
+  ): void {
+    const session = state.session;
+    for (const { content, options, report } of replay) {
+      if (state.cancelled || this.active.get(runId) !== state || this.disposed) break;
+      if (session?.open && session.sendMessage(content, options)) {
+        if (report) acceptReport(report);
+      } else if (report) {
+        (state.reportWakesOnDrop ??= []).push(report);
+      }
+    }
   }
 
   /** A child can wake a dormant parent, but must not compete with a queued job or a human stop. */
@@ -3590,7 +3643,12 @@ export class RunManager {
     const note = (message: string, tone?: 'danger') =>
       this.store.appendEvent(runId, { type: 'note', stepId: ctx.stepId, message, ...(tone ? { tone } : {}) });
     const overBudget = this.enforceDispatchBudget(runId, note);
-    const rePrompted = !dispatched && !overBudget && this.deliverOwnInbox(runId, ctx.state, ctx.stepId, turnText);
+    // Native replies can be asynchronous. Give the answering turn its boundary before sending
+    // another prompt, which could otherwise supersede the turn on OpenCode.
+    const safeToPrompt = !dispatched && !overBudget && parseAskMarker(turnEndMarkerText(turnText)) === null;
+    const rePrompted = safeToPrompt && (
+      this.retryHeldReports(runId, ctx.state) || this.deliverOwnInbox(runId, ctx.state, ctx.stepId, turnText)
+    );
     // The filesystem channel's SIGNAL: this turn may have written into a sibling's or the root's
     // inbox. Wake every parked recipient now — the writer's turn end is the one moment cezar
     // knows something may have changed on disk without watching it.
@@ -3619,7 +3677,7 @@ export class RunManager {
     const supervising = this.supervisedChildCount(runId) > 0;
     if (!this.hasContinueBudget(state, supervising)) return false;
     const digest = this.flushInbox(runId);
-    if (!digest || !state.session.sendMessage([{ type: 'text', text: digest }])) return false;
+    if (!digest || !state.session.sendMessage([{ type: 'text', text: digest }], { userAuthored: false })) return false;
     this.store.appendEvent(runId, {
       type: 'note',
       stepId,
@@ -5676,6 +5734,7 @@ export class RunManager {
   ): PendingContinuation & {
     persistedImages: ContentBlock[];
     persistedAttachments: PersistedAttachment[];
+    reportWakeUserText?: string;
   } {
     const run = this.store.getRun(runId);
     if (!run) {
@@ -5685,18 +5744,24 @@ export class RunManager {
     // The newest instructions win, labelled by age — not the first objective as "current".
     const later = laterInstructions(this.store.readEvents(runId), run.task, CEZAR_OPENINGS);
     const reportWake = continuation.reportWake;
-    const newUserInput = reportWake && stack.some((message) => !reportWake.priorQueuedIds.includes(message.id));
-    const prompt = resumeWithContext(newUserInput ? 'Continue.' : continuation.prompt, run.task, later, stack.map((message) => message.text));
+    const newMessages = reportWake ? stack.filter((message) => !reportWake.priorQueuedIds.includes(message.id)) : [];
+    const reportWakeUserText = newMessages.length ? newMessages.map((message) => message.text.trim()).filter(Boolean).join('\n\n') : undefined;
+    const contextStack = reportWake ? stack.filter((message) => reportWake.priorQueuedIds.includes(message.id)) : stack;
+    const contextTexts = contextStack.map((message) => message.text);
+    const prompt = reportWakeUserText === undefined
+      ? resumeWithContext(continuation.prompt, run.task, later, contextTexts)
+      : resumeWithContext(reportWakeUserText, run.task, [...later, ...contextTexts], []);
     const persisted = this.readPersistedAttachments(
       runId,
-      stack.flatMap((message) => message.images ?? []),
+      (newMessages.length ? newMessages : stack).flatMap((message) => message.images ?? []),
       'queued',
     );
     const opening = this.readPersistedAttachments(runId, continuation.attachmentUrls ?? [], 'continue');
     return {
       ...continuation,
       prompt,
-      reportWake: newUserInput ? undefined : reportWake,
+      reportWake: newMessages.length ? undefined : reportWake,
+      reportWakeUserText,
       persistedImages: [...opening.blocks, ...persisted.blocks],
       persistedAttachments: [...opening.attachments, ...persisted.attachments],
     };
@@ -5925,17 +5990,26 @@ export class RunManager {
   }
 
   /** Deliver anything `deferMessage` buffered, once the session is live. */
-  private flushDeferred(runId: string): void {
-    let sent = 0;
-    // Delivery emits synchronous store events. Keep new arrivals behind this queue and
-    // read them from the live buffer, so a snapshot can't overwrite them at the end.
-    // Stop at the first refusal to keep the remaining messages in order for the next session.
-    while (true) {
-      const content = this.deferredMessages.get(runId)?.[sent];
-      if (!content || !this.sendMessageNow(runId, content, { replyNoted: true })) break;
-      sent += 1;
+  private async flushDeferred(runId: string): Promise<void> {
+    const state = this.active.get(runId);
+    const session = state?.session;
+    if (!state || !session?.open || state.flushingDeferred || !this.deferredMessages.has(runId)) return;
+    state.flushingDeferred = true;
+    try {
+      while (this.active.get(runId) === state && state.session === session && !state.cancelled && !this.disposed) {
+        const head = this.deferredMessages.get(runId)?.[0];
+        if (!head) break;
+        // Async skill/PR preparation takes ownership of the attempt, not the queue item.
+        // A refusal leaves the head and every message that arrived behind it in the buffer.
+        const delivered = await new Promise<boolean>((settle) => {
+          if (!this.sendMessageNow(runId, head, { replyNoted: true }, settle)) settle(false);
+        });
+        if (!delivered) break;
+      }
+    } finally {
+      state.flushingDeferred = undefined;
+      if (this.active.get(runId) === state && state.session !== session) void this.flushDeferred(runId);
     }
-    if (sent) this.setDeferred(runId, this.deferredMessages.get(runId)?.slice(sent));
   }
 
   /**
@@ -5949,8 +6023,16 @@ export class RunManager {
     return this.sendMessageNow(runId, content, options);
   }
 
-  private sendMessageNow(runId: string, content: PastedContent[], options: SendMessageOptions): boolean {
-    const delivered = this.deliverMessage(runId, content, true, undefined, options.askRequestId) || this.reopenIdleParked(runId, content, options.askRequestId);
+  private sendMessageNow(
+    runId: string, content: PastedContent[], options: SendMessageOptions, onDelivery?: (delivered: boolean) => void,
+  ): boolean {
+    const settle = onDelivery && ((delivered: boolean) => {
+      const pending = this.deferredMessages.get(runId);
+      if (delivered && pending?.[0] === content) this.setDeferred(runId, pending.slice(1));
+      onDelivery(delivered);
+    });
+    const delivered = this.deliverMessage(runId, content, true, undefined, options.askRequestId, undefined, settle)
+      || (!onDelivery && this.reopenIdleParked(runId, content, options.askRequestId));
     if (delivered) {
       if (!options.replyNoted) this.noteAskReply(runId, messageText(content), options.askRequestId);
       const state = this.active.get(runId);
@@ -5990,6 +6072,7 @@ export class RunManager {
     /** The ask this message answers: left out of the open-questions block it carries. */
     answering?: string,
     report?: DispatchPendingReport,
+    onDelivery?: (delivered: boolean) => void,
   ): boolean {
     if (this.lifecycle.isBlocked(runId)) return false;
     const state = this.active.get(runId);
@@ -6005,9 +6088,11 @@ export class RunManager {
       const answer = state.graphAnswer;
       state.graphAnswer = undefined;
       answer(text);
+      onDelivery?.(true);
       return true;
     }
-    if (!state?.session?.open || state.cancelled || state.closingOnDone) return false;
+    const session = state?.session;
+    if (!state || !session?.open || state.cancelled || state.closingOnDone || state.finishRequested) return false;
     let prepared = preparedUserMessage;
     if (userAuthored && !prepared) {
       const imageLibraryWrites: Array<() => void> = [];
@@ -6017,7 +6102,8 @@ export class RunManager {
     // A refused send will be retried from the buffer. Record a transcript row
     // only once input has been accepted by the runner or by an async delivery.
     const recordAcceptedInput = () => {
-      if (!prepared || preparedUserMessage) return;
+      if (!prepared || prepared.inputRecorded) return;
+      prepared.inputRecorded = true;
       this.store.appendEvent(runId, {
         type: 'user-message',
         stepId: state.currentStepId,
@@ -6031,21 +6117,29 @@ export class RunManager {
     // ACCEPTED here (the caller's delivery ladder stops, as it would for a sent message) and
     // delivered once the tree is ours. Every wake-up that lands meanwhile rides the same wait.
     if (state.repoRootParked && !(state.repoRootResume === undefined && this.claimFreeRepoRoot(state, runId))) {
-      recordAcceptedInput();
+      if (!onDelivery) recordAcceptedInput();
       if (report) (state.reportWakesOnDrop ??= []).push(report);
       const resume = (state.repoRootResume ??= this.resumeRepoRoot(runId, state));
       void resume.then((acquired) => {
-        if (!acquired || this.active.get(runId) !== state) return;
+        if (!acquired || this.active.get(runId) !== state || state.session !== session || state.cancelled || this.disposed) {
+          onDelivery?.(false);
+          return;
+        }
         // Another in-place task held the tree while we waited, so this session's picture of it may
         // be stale. Delivered as its own engine message, ahead of the one the run woke for, so a
         // user-authored wake-up stays verbatim in the transcript.
-        if (report) state.session?.sendMessage([{ type: 'text', text: REPO_ROOT_RESUMED_NOTE }]);
-        else this.deliverMessage(runId, [{ type: 'text', text: REPO_ROOT_RESUMED_NOTE }], false);
-        if (this.deliverMessage(runId, content, userAuthored, prepared, answering, report) || report) return;
+        if (report) {
+          session.sendMessage([{ type: 'text', text: REPO_ROOT_RESUMED_NOTE }], { userAuthored: false });
+          this.retryHeldReports(runId, state);
+          return;
+        }
+        this.deliverMessage(runId, [{ type: 'text', text: REPO_ROOT_RESUMED_NOTE }], false);
+        if (this.deliverMessage(runId, content, userAuthored, prepared, answering, undefined, onDelivery)) return;
+        if (onDelivery) return onDelivery(false);
         // The session closed while we waited: keep the message the way the ladder would.
         // `sendMessage` already recorded the reply when this was accepted.
         if (!this.enqueueMessage(runId, content)) this.deferMessage(runId, content, { replyNoted: true });
-      });
+      }).catch(() => onDelivery?.(false));
       return true;
     }
 
@@ -6075,10 +6169,10 @@ export class RunManager {
     const needsPrCheckout = prepared !== undefined && prepared.prCheckoutNote === undefined && workflowChecksOutPr(runRecord?.workflowDef);
     const awaitingPrep = prepared !== undefined && (!prepared.skills || prepared.prCheckoutNote === undefined);
     if (prepared && awaitingPrep && (needsSkills || needsPrCheckout || state.skillMessageDelivery)) {
-      recordAcceptedInput();
+      if (!onDelivery) recordAcceptedInput();
       const message = prepared;
       const delivery = (state.skillMessageDelivery ?? Promise.resolve()).then(async () => {
-        const stillLive = () => this.active.get(runId) === state && state.session?.open && !state.cancelled && !state.finishRequested;
+        const stillLive = () => this.active.get(runId) === state && state.session === session && session.open && !state.cancelled && !state.finishRequested;
         if (stillLive() && !this.disposed) {
           if (!message.skills) {
             message.skills = needsSkills ? await this.provisionTaskSkills(state, { slash, text }) : NO_TASK_SKILLS;
@@ -6087,13 +6181,15 @@ export class RunManager {
             const latest = this.store.getRun(runId);
             message.prCheckoutNote = latest ? (await this.refreshPrCheckout(runId, state, latest, text, true)) ?? '' : '';
           }
-          if (stillLive() && !this.disposed && this.deliverMessage(runId, content, userAuthored, message, answering)) return;
+          if (stillLive() && !this.disposed && this.deliverMessage(runId, content, userAuthored, message, answering, undefined, onDelivery)) return;
         }
+        if (onDelivery) return onDelivery(false);
         if (this.disposed || !this.store.getRun(runId)) return;
         // The message is already in the thread. A replacement session has a new owner and may
         // have been closed by Finish, so retry only on an explicit user action.
         this.store.appendEvent(runId, { type: 'lifecycle', message: 'the session closed while preparing the message. Continue the task to retry it.' });
       }).catch(() => {
+        if (onDelivery) return onDelivery(false);
         this.store.appendEvent(runId, { type: 'lifecycle', message: 'a message could not be delivered after preparing its context' });
       });
       state.skillMessageDelivery = delivery;
@@ -6117,10 +6213,16 @@ export class RunManager {
     // Every turn names the run's open questions so the agent can close stale ones (Questions inbox spec).
     const asksBlock = openAsksBlock(this.store.getRun(runId)?.asks, answering);
     const deliverable = asksBlock ? [...withAttachments, { type: 'text' as const, text: asksBlock }] : withAttachments;
-    const delivered = state.session.sendMessage(deliverable);
+    const acceptReport = () => {
+      if (report && !state.cancelled && this.active.get(runId) === state) this.ackPendingReports(runId, [report]);
+    };
+    const delivered = report && state.resumeFallback
+      ? state.resumeFallback.sendReport(deliverable, report, acceptReport)
+      : session.sendMessage(deliverable, { userAuthored });
     if (delivered) {
+      onDelivery?.(true);
       recordAcceptedInput();
-      if (report) this.ackPendingReports(runId, [report]);
+      if (report && !state.resumeFallback) acceptReport();
       if (prepared?.skills?.missingShared.length) {
         this.store.appendEvent(runId, missingSharedSkillsEvent(state.currentStepId, prepared.skills.missingShared));
       }
@@ -6625,6 +6727,9 @@ export class RunManager {
         error: undefined,
         finishedAt: undefined,
         currentStepId: undefined,
+        ...(reportWake.reportWake && run.dispatch ? {
+          dispatch: { ...run.dispatch, reportWake: { stepId, ...reportWake.reportWake } },
+        } : {}),
         ...(agentSwitch ? {
           activity: undefined, modelIdentity: undefined, actualModel: undefined,
           agentSwitch: {
@@ -6653,6 +6758,7 @@ export class RunManager {
       runId, opening.stepId, opening.sessionId, opening.backend, hydrated?.prompt ?? opening.prompt, opening.images,
       hydrated?.persistedImages, hydrated?.persistedAttachments, ownerToken, opening.freshContext === true,
       (hydrated ?? opening).reportWake !== undefined,
+      hydrated?.reportWakeUserText,
     )).catch((err: unknown) => {
       this.failOwnedContinuation(runId, ownerToken, err instanceof Error ? err.message : String(err));
       if (!this.abandonCancelledStart(runId)) this.starting.delete(runId);
@@ -6728,6 +6834,7 @@ export class RunManager {
     effectiveOwnerToken = Symbol('run-owner'),
     freshContext = false,
     reportWake = false,
+    reportWakeUserText?: string,
   ): Promise<void> {
     // Continuation runs in the task's worktree when it still exists (spec
     // 006) — the resumed session sees exactly what the original run left.
@@ -6864,10 +6971,14 @@ export class RunManager {
       stepId,
       text: this.store.getRun(runId)?.fallbackEpisode?.current?.stepId === stepId
         ? 'Sent automatically by cezar: Continue this task from the previous agent’s handoff and the existing worktree.'
-        : prompt,
+        : reportWakeUserText ?? prompt,
       imageCount: openingImages.filter((b) => b.type === 'image').length,
       ...(attachments.length ? { images: attachments.map((saved) => saved.url) } : {}),
     });
+    const dispatch = this.store.getRun(runId)?.dispatch;
+    if (dispatch?.reportWake?.stepId === stepId) {
+      this.store.updateRun(runId, { dispatch: { ...dispatch, reportWake: undefined } });
+    }
     this.openingContinuations.delete(runId);
     const switchRecord = this.store.getRun(runId)?.agentSwitch;
     if (switchRecord?.continuationStepId === stepId && switchRecord.continuationInput) {
@@ -7261,7 +7372,7 @@ export class RunManager {
     // Re-export the PR head BEFORE `workflowLaunchSpec` checks whether `prCheckoutDir` exists:
     // `github.pr-checkout` only runs at workflow start, so a continued, fresh-continued, retried
     // or switched review task would otherwise read a stale head (or no checkout at all).
-    const userInstruction = reportWake ? undefined : prompt;
+    const userInstruction = reportWake ? undefined : reportWakeUserText ?? prompt;
     const prCheckoutNote = record ? await this.refreshPrCheckout(runId, state, record, userInstruction) : undefined;
     if (this.disposed || state.cancelled || this.active.get(runId) !== state) {
       this.dropActive(runId, state);
@@ -7323,7 +7434,9 @@ export class RunManager {
     const expandedPrompt = [
       continueProfile.trackerContext,
       prCheckoutNote,
-      userInstruction === undefined ? prompt : expandRegistrySlashSkillText(userInstruction, state.skills ?? [], continueBackend, continueSkills.missingShared),
+      userInstruction === undefined ? prompt
+        : expandRegistrySlashSkillText(userInstruction, state.skills ?? [], continueBackend, continueSkills.missingShared)
+          + (reportWakeUserText === undefined ? '' : prompt.slice(reportWakeUserText.length)),
       ...taskSkillNotes(continueSkills),
     ].filter(Boolean).join('\n\n');
     const treeInbox = this.flushInbox(runId);
@@ -7337,8 +7450,13 @@ export class RunManager {
     const recordedPrompt = await this.refreshedExtraPrompt(runId, record?.systemPrompt);
     this.clearTestCommandRecord(runId);
     const planUsage = this.planUsageTracker(runId, continueProfile.planUsageAccount);
-    const launch = (launchSessionId: string, resume: boolean, context: string | undefined): AgentSession => {
-      const reports = this.openingReports(runId);
+    const launch = (launchSessionId: string, resume: boolean, context: string | undefined, replay: readonly ResumeMessage[] = []): AgentSession => {
+      const reports = this.openingReports(runId, replay);
+      const acceptOpeningReports = () => {
+        if (!state.cancelled && !sessionError && this.active.get(runId) === state) reports.accept();
+      };
+      if (resume) resumeGuard.acceptWhenProven(acceptOpeningReports);
+      state.reportWakesOnDrop = undefined;
       const openingBlocks = [reports.block, ...treeBlocks].filter(Boolean);
       const openingPrompt = openingBlocks.length ? `${openingBlocks.join('\n\n')}\n\n---\n\n${freshPrompt}` : freshPrompt;
       const heading = reportWake ? '## Dispatched task updates' : '## New user instruction';
@@ -7385,30 +7503,39 @@ export class RunManager {
           timeoutMs: 0,
         },
         (event) => {
-          if (event.type === 'turn-end' && !state.cancelled) reports.accept();
+          if (!resume && event.type === 'turn-end') acceptOpeningReports();
           planUsage?.event(event);
           onEvent(event);
         },
         {
           onUiEvent: (event) => {
-            if (event.type === 'turn.started' && !state.cancelled) reports.accept();
+            if (!resume && event.type === 'turn.started') acceptOpeningReports();
             planUsage?.ui(event);
-            if (!resumeGuard.holdUi(event)) this.handleRunnerUiEvent(runId, state, sink, event);
+            if (!resumeGuard.holdUi(event)) {
+              this.handleRunnerUiEvent(runId, state, sink, event);
+            } else if (event.type === 'session.error' && event.fatal && sessionError === undefined) {
+              sessionError = event.message;
+              interruptAfterGrace(state.session);
+            }
           },
           canAskPermission: () => this.canAskPermission(state),
         },
       );
       if (started.open) void started.result.then(() => {
-        if (!state.cancelled && !sessionError) reports.accept();
+        if (state.cancelled || sessionError || this.active.get(runId) !== state) return;
+        if (resume) resumeGuard.complete();
+        else acceptOpeningReports();
       }, () => undefined);
+      state.resumeFallback = resume ? resumeGuard : undefined;
       state.session = resume ? resumeGuard.track(started) : started;
       state.closingOnDone = undefined;
       state.sessionEverOpened = true;
       // Set before the flush: `session.started` arrives later, and a buffered `/command` picks its variant by it.
       state.sessionBackend = continueBackend;
-      this.flushDeferred(runId);
       state.interrupt = () => started.interrupt();
       if (started.pid !== undefined) registerRunProcess(runId, started.pid);
+      this.replayResumeMessages(runId, state, replay, reports.replayAccepted);
+      void this.flushDeferred(runId);
       return started;
     };
     let session = launch(spawnSessionId, sessionId !== undefined, portableContext);
@@ -7435,8 +7562,7 @@ export class RunManager {
           this.attachmentsDir(runId),
         );
         await trackFallbackOutcome(() => {
-          session = launch(freshId, false, context);
-          for (const content of replay) session.sendMessage(content);
+          session = launch(freshId, false, context, replay);
           return session.result;
         }, {
           cancelled: () => state.cancelled || this.active.get(runId) !== state,
@@ -9980,9 +10106,14 @@ export class RunManager {
     this.beginUsageInvocation(runId, state, step.id);
     if (state.cancelled) return 'cancelled';
     const planUsage = this.planUsageTracker(runId, stepProfile.planUsageAccount);
-    const launch = (launchSessionId: string, resume: boolean, prompt: string): AgentSession => {
+    const launch = (launchSessionId: string, resume: boolean, prompt: string, replay: readonly ResumeMessage[] = []): AgentSession => {
       // Snapshot after all startup awaits, including the ones between workflow steps.
-      const reports = this.openingReports(runId);
+      const reports = this.openingReports(runId, replay);
+      const acceptOpeningReports = () => {
+        if (!state.cancelled && !sessionError && this.active.get(runId) === state) reports.accept();
+      };
+      if (resume) resumeGuard.acceptWhenProven(acceptOpeningReports);
+      state.reportWakesOnDrop = undefined;
       const started = runner.startSession(
         {
           // Skill body, then the dispatch prompt (spec 2026-09-10-dispatch — how a task dispatches,
@@ -10039,7 +10170,7 @@ export class RunManager {
           timeoutMs: interactive ? 0 : undefined,
         },
         (event) => {
-          if (event.type === 'turn-end' && !state.cancelled) reports.accept();
+          if (!resume && event.type === 'turn-end') acceptOpeningReports();
           planUsage?.event(event);
           onEvent(event);
         },
@@ -10050,19 +10181,30 @@ export class RunManager {
           // the user's answer rather than have the runner close it first (#917).
           autoEndAfterFirstTurn: false,
           onUiEvent: (event) => {
-            if (event.type === 'turn.started' && !state.cancelled) reports.accept();
+            if (!resume && event.type === 'turn.started') acceptOpeningReports();
             planUsage?.ui(event);
-            if (!resumeGuard.holdUi(event)) this.handleRunnerUiEvent(runId, state, sink, event);
+            if (!resumeGuard.holdUi(event)) {
+              this.handleRunnerUiEvent(runId, state, sink, event);
+            } else if (event.type === 'session.error' && event.fatal && sessionError === undefined) {
+              sessionError = event.message;
+              interruptAfterGrace(state.session);
+            }
           },
           canAskPermission: () => this.canAskPermission(state),
         },
       );
       if (started.open) void started.result.then(() => {
-        if (!state.cancelled && !sessionError) reports.accept();
+        if (state.cancelled || sessionError || this.active.get(runId) !== state) return;
+        if (resume) resumeGuard.complete();
+        else acceptOpeningReports();
       }, () => undefined);
+      attach(started, resume);
+      this.replayResumeMessages(runId, state, replay, reports.replayAccepted);
+      void this.flushDeferred(runId);
       return started;
     };
     const attach = (started: AgentSession, resume: boolean): AgentSession => {
+      state.resumeFallback = resume ? resumeGuard : undefined;
       state.session = resume ? resumeGuard.track(started) : started;
       state.sessionEverOpened = true;
       // A Finish pressed on an earlier step's session is not a repeat of one on this session.
@@ -10070,14 +10212,13 @@ export class RunManager {
       state.acceptReviewOnDrop = undefined;
       // Set before the flush: `session.started` arrives later, and a buffered `/command` picks its variant by it.
       state.sessionBackend = stepBackend;
-      this.flushDeferred(runId);
       state.currentStepId = step.id;
       state.interrupt = () => started.interrupt();
       if (started.pid !== undefined) registerRunProcess(runId, started.pid);
       return started;
     };
     try {
-      session = attach(launch(sessionId, graphHooks?.resumeSessionId !== undefined, userPrompt), graphHooks?.resumeSessionId !== undefined);
+      session = launch(sessionId, graphHooks?.resumeSessionId !== undefined, userPrompt);
     } catch (err) {
       state.currentStepId = undefined;
       return err instanceof Error ? err.message : String(err);
@@ -10102,8 +10243,7 @@ export class RunManager {
         emit({ type: 'note', stepId: step.id, message: MISSING_SESSION_NOTE });
         const context = freshContinuationContext(record, this.store.readEvents(runId), this.attachmentsDir(runId));
         result = await trackFallbackOutcome(() => {
-          session = attach(launch(freshId, false, `${context}\n\n---\n\n## New user instruction\n${userPrompt}`), false);
-          for (const content of replay) session.sendMessage(content);
+          session = launch(freshId, false, `${context}\n\n---\n\n## New user instruction\n${userPrompt}`, replay);
           return session.result;
         }, {
           cancelled: () => state.cancelled || this.active.get(runId) !== state,
@@ -10132,6 +10272,7 @@ export class RunManager {
       }
       this.clearMonitoringWakeTimer(state, runId);
       state.session = undefined;
+      state.resumeFallback = undefined;
       state.closingOnDone = undefined;
       state.currentStepId = undefined;
       state.interrupt = () => undefined;
@@ -11293,7 +11434,7 @@ export class RunManager {
       });
       return false;
     }
-    if (!state.session?.sendMessage([{ type: 'text', text: AUTONOMOUS_NUDGE }])) return false;
+    if (!state.session?.sendMessage([{ type: 'text', text: AUTONOMOUS_NUDGE }], { userAuthored: false })) return false;
     this.store.appendEvent(runId, {
       type: 'note',
       stepId,
@@ -11373,7 +11514,7 @@ export class RunManager {
       }
       return false;
     }
-    if (!state.session.sendMessage([{ type: 'text', text: COMPACTION_CONTINUE_NUDGE }])) return false;
+    if (!state.session.sendMessage([{ type: 'text', text: COMPACTION_CONTINUE_NUDGE }], { userAuthored: false })) return false;
     state.compactionContinues = attempts + 1;
     this.store.appendEvent(runId, {
       type: 'note',
