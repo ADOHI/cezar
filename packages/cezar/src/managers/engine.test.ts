@@ -5067,6 +5067,19 @@ describe('ManagerEngine', () => {
       engine.taskChanged('alpha', dataDir(), { ...child, status: 'done', finishedAt: later(1) }, () => undefined);
       expect(cards(id).map((message) => message.taskReport)).toEqual([{ projectId: 'alpha', runId: 'child', state: 'done', rootRunId: 'root' }]);
     });
+
+    it('alerts the dispatch root follower once when a child session close stalls', async () => {
+      const engine = followedEngine();
+      const id = await create(engine, 0);
+      const child = run({ id: 'child', dispatch: { rootRunId: 'root', parentRunId: 'root' } as NonNullable<RunRecord['dispatch']> });
+      runs = [run({ id: 'root' }), child];
+      await engine.followTask(id, { projectId: 'alpha', runId: 'root' });
+      engine.taskSessionCloseStalled('alpha', child, 'close-1');
+      await engine.followTask(id, { projectId: 'alpha', runId: 'child' });
+      engine.taskSessionCloseStalled('alpha', child, 'close-1');
+      expect(assistants(id)).toMatchObject([{ important: true, text: expect.stringContaining('[[task:alpha/child]]') }]);
+      expect(backend.specs).toHaveLength(0);
+    });
   });
 
   describe('deactivation (spec 2026-11-19-manager-deactivate)', () => {
