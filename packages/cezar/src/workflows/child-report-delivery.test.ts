@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -89,7 +89,7 @@ vi.mock('../core/runner-factory.ts', () => ({
         openingDelivery,
         confirmOpening,
         confirmNextPost() {
-          // The transport releases an ordinary POST only after the opening turn.
+          // Release only this POST's receipt. The turn's activity and end are separate signals.
           const post = pendingPosts.shift();
           if (!open || !post) throw new Error('No open follow-up POST to confirm');
           if (nativePrompt && (!post.delivery.userAuthored || post.options?.allowNativeReply === false)) {
@@ -106,7 +106,7 @@ vi.mock('../core/runner-factory.ts', () => ({
         startTurn: () => options.onUiEvent?.({ type: 'turn.started', turnId: 'fixture-opening-turn' }),
         showActivity: () => {
           if (spec.sessionId) emit({ type: 'session', sessionId: spec.sessionId });
-          emit({ type: 'text', text: 'Working on the task.' });
+          emit({ type: 'text', text: workingText });
         },
         completeTurn: () => emit({ type: 'turn-end' }),
         requestNativeInput(kind: NativePrompt) {
@@ -199,6 +199,7 @@ const twoSteps: WorkflowDef = {
   ...review, steps: [...review.steps, { id: 'next', name: 'Next', prompt: 'Next step' }],
 };
 const wait = { timeout: 10_000, interval: 20 };
+const workingText = 'Working on the task.';
 const text = (value: string) => [{ type: 'text' as const, text: value }];
 const followUps = (blocks: ContentBlock[][]) =>
   blocks.flat().flatMap((block) => block.type === 'text' ? [block.text] : []);
@@ -307,6 +308,11 @@ describe('settled child reports across parent sessions', { timeout: 30_000 }, ()
   }
 
   const pending = (id: string, source = store) => source.getRun(id)?.dispatch?.pendingReports ?? [];
+  function deferredCount(id: string) {
+    const file = join(dataDir, 'runs', `${id}.deferred-messages`);
+    return existsSync(file) ? Number(readFileSync(file, 'utf8')) : 0;
+  }
+
   function expectPendingOnDisk(parentId: string, childId: string) {
     store.flush();
     expect.soft(pending(parentId, RunStore.open(dataDir))).toMatchObject([
@@ -577,6 +583,96 @@ describe('settled child reports across parent sessions', { timeout: 30_000 }, ()
     assertReportTurn(id, resumed);
     await assertNoReplay(id, resumed);
   });
+
+  it.each(['confirm before DONE', 'close before confirmation'] as const)(
+    'delivers post-opening OpenCode inputs in FIFO order when they %s', async (outcome) => {
+      fixture.backend = 'opencode';
+      const id = await parent(work);
+      const first = sessions(id)[0]!;
+      first.settle();
+      await inactive(id);
+      const report = await child(id);
+      const openingMessage = 'Resume the work';
+      const human = { text: 'POST_OPENING_HUMAN_514', userAuthored: true };
+      const synthetic = { text: expect.stringContaining(reportResult), userAuthored: false };
+
+      expect(manager.continueRun(id, { text: openingMessage })).toEqual({ ok: true });
+      const resumed = await opening(id, 2);
+      expect(resumed.spec.resume).toBe(true);
+      expect(resumed.spec.sessionId).toBe(first.spec.sessionId);
+      resumed.startTurn();
+      resumed.confirmOpening(true);
+      await expect(resumed.openingDelivery).resolves.toBe(true);
+      const stepId = store.getRun(id)?.currentStepId;
+      resumed.showActivity();
+      expect(store.readEvents(id)).toContainEqual(expect.objectContaining({ type: 'text', text: workingText, stepId }));
+      expect(deferredCount(id)).toBe(0);
+      expect(pending(id)).toEqual([]);
+      expect(resumed.attempts).toEqual([]);
+
+      // No turn-end signal has fired. An ordinary send can reach the runner mid-turn.
+      expect(manager.sendMessage(id, text(human.text))).toBe(true);
+      await vi.waitFor(() => expect(resumed.pendingPosts.map(({ delivery }) => delivery)).toEqual([human]), wait);
+      await settleChild(report, id);
+      expect.soft(resumed.attempts, 'the report waits behind the unconfirmed human input').toEqual([human]);
+      expect.soft(resumed.pendingPosts[0]?.options).toMatchObject({
+        userAuthored: true, allowNativeReply: false, onDelivery: expect.any(Function),
+      });
+      expect(resumed.deliveries).toEqual([]);
+      expect.soft(deferredCount(id), 'local admission leaves the input held').toBe(1);
+      expectPendingOnDisk(id, report.id);
+      assertNoReportSideEffects(id, [openingMessage]);
+
+      if (outcome === 'close before confirmation') {
+        resumed.closeOnDone();
+        expect(resumed.deliveries).toEqual([]);
+        expect.soft(deferredCount(id), 'closing without a receipt leaves the input held').toBe(1);
+        expectPendingOnDisk(id, report.id);
+        expect(manager.continueRun(id)).toEqual({ ok: true });
+        resumed.settle();
+
+        const retry = await opening(id, 3);
+        expect(retry.spec.userPrompt.match(new RegExp(human.text, 'g')) ?? []).toEqual([human.text]);
+        expect(retry.spec.userPrompt).not.toContain(marker);
+        expect(retry.pendingPosts).toEqual([]);
+        expect(deferredCount(id)).toBe(1);
+        assertNoReportSideEffects(id, [openingMessage]);
+        retry.startTurn();
+        retry.confirmOpening(true);
+        await expect(retry.openingDelivery).resolves.toBe(true);
+        retry.showActivity();
+        retry.completeTurn();
+        await vi.waitFor(() => expect(retry.pendingPosts.map(({ delivery }) => delivery)).toEqual([synthetic]), wait);
+        expect(deferredCount(id)).toBe(0);
+        expectPendingOnDisk(id, report.id);
+        retry.confirmNextPost();
+        expect(retry.deliveries).toEqual([synthetic]);
+        expect(retry.attempts).toEqual([synthetic]);
+        assertReportTurn(id, retry, [openingMessage, human.text]);
+        await assertNoReplay(id, retry);
+      } else {
+        resumed.confirmNextPost();
+        // A receipt can release the next input while the resumed turn is still active.
+        await vi.waitFor(() => expect(resumed.pendingPosts.map(({ delivery }) => delivery)).toEqual([synthetic]), wait);
+        expect(resumed.deliveries).toEqual([human]);
+        expect(deferredCount(id)).toBe(0);
+        expectPendingOnDisk(id, report.id);
+        assertNoReportSideEffects(id, [openingMessage, human.text]);
+        resumed.confirmNextPost();
+        expect(resumed.deliveries).toEqual([human, synthetic]);
+        expect(resumed.attempts).toEqual([human, synthetic]);
+        assertReportTurn(id, resumed, [openingMessage, human.text]);
+        resumed.closeOnDone();
+        await assertNoReplay(id, resumed);
+      }
+
+      const next = sessions(id).at(-1)!;
+      expect(next.spec.userPrompt).not.toContain(human.text);
+      expect(next.attempts).toEqual([]);
+      expect(deferredCount(id)).toBe(0);
+      assertNoReportSideEffects(id, [openingMessage, human.text, 'Later human follow-up']);
+    },
+  );
 
   it.each(['question', 'permission'] as const)('holds a live child report while a native %s is pending', async (kind) => {
     const id = await parent(work);

@@ -76,7 +76,7 @@ const server = createServer(async (req, res) => {
       const { text } = JSON.parse(body);
       const turn = ++promptCount;
       log({ kind: 'prompt', method, url, text, turn });
-      if (plan === 'hold-sequenced-receipt') await gate(`receipt-${instance}-${turn}`);
+      if (plan === 'hold-sequenced-receipt' || plan === 'hold-fallback-wait') await gate(`receipt-${instance}-${turn}`);
       else if (plan === 'drop-first' || plan.endsWith('-receipt') || plan === 'hold-rejected-prompt') await gate();
       if (plan === 'drop-first') {
         log({ kind: 'dropped', turn });
@@ -91,6 +91,10 @@ const server = createServer(async (req, res) => {
     }
     const wait = /^\/api\/experimental\/session\/(ses_reports_\d+)\/wait$/.exec(url);
     if (method === 'POST' && wait && stream) {
+      if (plan === 'hold-fallback-wait') {
+        log({ kind: 'wait', method, url, turn: promptCount });
+        await gate();
+      }
       finishTurn(wait[1], promptCount);
       res.writeHead(204).end();
       return;

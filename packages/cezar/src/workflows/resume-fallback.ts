@@ -149,6 +149,19 @@ export class ResumeFallback {
     });
   }
 
+  /** A workflow-owned input stays in that queue until receipt and resume proof. */
+  sendQueued(message: ResumeMessage, accept: () => void, settle: (delivered: boolean) => void): boolean {
+    if (!this.transport) return false;
+    const { session, send } = this.transport;
+    return sendWithDelivery(session, message, (delivered) => {
+      if (!delivered) settle(false);
+      else this.acceptWhenProven(() => {
+        accept();
+        settle(true);
+      });
+    }, send);
+  }
+
   sendReplay(message: ResumeMessage, accept: () => void, settle: (delivered: boolean) => void): boolean {
     if (!this.transport) return false;
     const { session, send } = this.transport;

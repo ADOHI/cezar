@@ -23,6 +23,7 @@ const HUMAN_A = 'HUMAN_REPLAY_A';
 const HUMAN_B = 'HUMAN_REPLAY_B';
 const HUMAN_DURING_WAKE = 'HUMAN_DURING_WAKE';
 const SEQUENCED_RECEIPT = 'hold-sequenced-receipt';
+const FALLBACK_WAIT = 'hold-fallback-wait';
 const GOAL_CLOSING = 'goal achieved — closing session';
 const POLL = { timeout: 5_000, interval: 20 };
 const STARTUP = { ...POLL, timeout: 8_000 };
@@ -35,6 +36,7 @@ type MockEvent = { instance: number } & (
   | { kind: 'reopen-response'; status: number }
   | { kind: 'create' | 'interrupt' | 'unexpected'; method: string; url: string }
   | { kind: 'prompt'; method: 'POST'; url: string; turn: number; text: string }
+  | { kind: 'wait'; method: 'POST'; url: string; turn: number }
   | { kind: 'response'; turn: number; status: number }
   | { kind: 'dropped'; turn: number }
 );
@@ -144,8 +146,12 @@ describe('OpenCode dispatch report delivery over HTTP', () => {
     return manager.deferMessage(runId, content, { userReply: true }) ? 'deferred' : 'refused';
   }
 
+  function deferredMarker(runId: string): string {
+    return join(root, '.ai', 'cezar', 'runs', `${runId}.deferred-messages`);
+  }
+
   function deferredCount(runId: string): number {
-    const file = join(root, '.ai', 'cezar', 'runs', `${runId}.deferred-messages`);
+    const file = deferredMarker(runId);
     return existsSync(file) ? Number(readFileSync(file, 'utf8')) : 0;
   }
 
@@ -169,13 +175,23 @@ describe('OpenCode dispatch report delivery over HTTP', () => {
     await expect.poll(() => receipts(instance), POLL).toContainEqual({ turn, status: 200 });
   }
 
+  async function promptOrInactive(runId: string, instance: number) {
+    return vi.waitFor(() => {
+      const prompt = prompts(instance)[0];
+      if (prompt || !manager.isActive(runId)) return prompt;
+      throw new Error(`Waiting for the opening prompt of instance ${instance}`);
+    }, STARTUP);
+  }
+
   async function verifyNoExtraWake(runId: string, sessionCap: number): Promise<void> {
     await expect.poll(() => manager.isActive(runId), POLL).toBe(false);
     const journal = events();
     await sleep(500);
     expect(manager.isActive(runId)).toBe(false);
     expect(events()).toEqual(journal);
-    expect(store.getRun(runId)?.status).toBe('done');
+    const run = store.getRun(runId);
+    const trace = journal.map(({ instance, kind }) => `${instance}/${kind}`).join(' ');
+    expect(run?.status, [run?.error, trace].filter(Boolean).join('\n')).toBe('done');
     expect(journal.filter(({ kind }) => kind === 'unexpected')).toEqual([]);
     const boots = journal.filter(({ kind }) => kind === 'boot');
     expect(boots.length).toBeLessThanOrEqual(sessionCap);
@@ -435,6 +451,138 @@ describe('OpenCode dispatch report delivery over HTTP', () => {
     expect(recoveryPrompts().map(({ instance, turn }) => ({ instance, turn }))).toEqual([
       { instance: 2, turn: 1 }, { instance: 3, turn: 1 },
     ]);
+  }, 30_000);
+
+  it('replays a say accepted after the fresh fallback opening receipt and before its first CEZ:DONE', async () => {
+    const report = REPORTS[0]!;
+    setup(['done', 'hold-missing', FALLBACK_WAIT, SEQUENCED_RECEIPT]);
+    const runId = start();
+    await expect.poll(() => prompts(1).length, STARTUP).toBe(1);
+    await settled(runId, 1, 1);
+    await expect.poll(() => manager.isActive(runId), POLL).toBe(false);
+    expect(manager.continueRun(runId, { text: HOLD_INSTRUCTION })).toEqual({ ok: true });
+    await expect.poll(() => events(2).find(({ kind }) => kind === 'reopen'), STARTUP).toMatchObject({
+      method: 'GET', url: '/api/session/ses_reports_1', status: 404,
+    });
+    deliverReports(runId, [report]);
+    release('hold-missing');
+    await expect.poll(() => prompts(3), STARTUP).toMatchObject([
+      { method: 'POST', url: '/api/session/ses_reports_3/prompt', turn: 1 },
+    ]);
+    expect(events(2).filter(({ kind }) => kind === 'reopen-response')).toMatchObject([{ status: 404 }]);
+    await exited(2);
+    expect(reportMarkers(prompts(3)[0]!.text)).toEqual([report]);
+    expect(receipts(3)).toEqual([]);
+    expect(durableReports(runId)).toEqual([report]);
+
+    release('receipt-3-1');
+    // Prove the manager consumed the receipt and released the prefix while the
+    // runner is still in its opening turn. A server-side response log cannot prove this.
+    await expect.poll(() => ({
+      wait: events(3).find(({ kind }) => kind === 'wait'),
+      reports: durableReports(runId),
+      queued: manager['resumeReplay'].get(runId)?.length ?? 0,
+      opening: manager['active'].get(runId)?.openingReplay !== undefined,
+      pendingUsers: deferredCount(runId),
+    }), POLL).toEqual({
+      wait: { instance: 3, kind: 'wait', method: 'POST', url: '/api/experimental/session/ses_reports_3/wait', turn: 1 },
+      reports: [], queued: 0, opening: false, pendingUsers: 0,
+    });
+    expect(manager['active'].get(runId)?.session?.open).toBe(true);
+    expect(store.readEvents(runId).filter(({ type }) => type === 'session.ended')).toHaveLength(1);
+    expect(transcript(runId)).toEqual([HOLD_INSTRUCTION]);
+
+    const admission = say(runId, HUMAN_A);
+    expect(admission).not.toBe('refused');
+    expect.soft(deferredCount(runId), `pending say after admission via ${admission}`).toBe(1);
+    expect.soft(transcript(runId)).toEqual([HOLD_INSTRUCTION]);
+    release(FALLBACK_WAIT);
+    await settled(runId, 3, 2);
+
+    const successor = await promptOrInactive(runId, 4);
+    if (successor) {
+      expect.soft(deferredCount(runId), 'say remains pending until the successor POST is acknowledged').toBe(1);
+      expect(transcript(runId)).toEqual([HOLD_INSTRUCTION]);
+      await confirmPrompt(successor);
+      await expect.poll(() => existsSync(deferredMarker(runId)), POLL).toBe(false);
+      await settled(runId, 4, 3);
+    }
+    await verifyNoExtraWake(runId, 4);
+    expect.soft(recoveryPrompts().map(({ instance, turn, text }) => ({
+      instance, turn, inputs: text.match(/REPORT_DELIVERY_FIRST|HUMAN_REPLAY_A/g) ?? [],
+    }))).toEqual([
+      { instance: 3, turn: 1, inputs: [report] },
+      { instance: 4, turn: 1, inputs: [HUMAN_A] },
+    ]);
+    expect(durableReports(runId)).toEqual([]);
+    expect(existsSync(deferredMarker(runId))).toBe(false);
+    expect(transcript(runId)).toEqual([HOLD_INSTRUCTION, HUMAN_A]);
+  }, 30_000);
+
+  it.each([
+    { arrival: 'say before report', order: [HUMAN_A, REPORTS[0]!] },
+    { arrival: 'report before say', order: [REPORTS[0]!, HUMAN_A] },
+  ])('keeps FIFO during ordinary Continue preparation for $arrival', async ({ order }) => {
+    const report = REPORTS[0]!;
+    setup(['done', SEQUENCED_RECEIPT, SEQUENCED_RECEIPT]);
+    const runId = start();
+    await expect.poll(() => prompts(1).length, STARTUP).toBe(1);
+    await settled(runId, 1, 1);
+    await expect.poll(() => manager.isActive(runId), POLL).toBe(false);
+
+    let releasePreparation!: () => void;
+    const preparation = new Promise<void>((resolve) => { releasePreparation = resolve; });
+    const landingPolicy = manager['landingPolicy'].bind(manager);
+    const target = manager as unknown as { landingPolicy: typeof landingPolicy };
+    const held = vi.spyOn(target, 'landingPolicy').mockImplementationOnce(async (...args) => {
+      await preparation;
+      return landingPolicy(...args);
+    });
+    try {
+      expect(manager.continueRun(runId, { text: HOLD_INSTRUCTION })).toEqual({ ok: true });
+      await expect.poll(() => held.mock.calls.length, POLL).toBe(1);
+      // Continue owns the run, but has not created the next runner or opened a session.
+      expect(manager.isActive(runId)).toBe(true);
+      expect(events(2)).toEqual([]);
+      expect(manager['active'].get(runId)?.session).toBeUndefined();
+      for (const input of order) {
+        if (input === HUMAN_A) expect(say(runId, input)).not.toBe('refused');
+        else deliverReports(runId, [input]);
+      }
+      expect(durableReports(runId)).toEqual([report]);
+      expect(deferredCount(runId)).toBe(1);
+      expect(events(2)).toEqual([]);
+      expect(transcript(runId)).toEqual([]);
+    } finally {
+      releasePreparation();
+      held.mockRestore();
+    }
+
+    let pending = [report];
+    for (const instance of [2, 3]) {
+      const prompt = await promptOrInactive(runId, instance);
+      if (!prompt) break;
+      expect(prompt).toMatchObject({ method: 'POST', turn: 1 });
+      expect(durableReports(runId)).toEqual(pending);
+      await confirmPrompt(prompt);
+      if (reportMarkers(prompt.text).includes(report)) pending = [];
+      await expect.poll(() => durableReports(runId), POLL).toEqual(pending);
+      await settled(runId, instance, instance);
+    }
+    await verifyNoExtraWake(runId, 3);
+    const wire = recoveryPrompts();
+    expect(wire[0]?.text).toContain(HOLD_INSTRUCTION);
+    expect(wire.filter(({ text }) => text.includes(HOLD_INSTRUCTION))).toHaveLength(1);
+    expect.soft(wire.flatMap(({ text }) => text.match(/REPORT_DELIVERY_FIRST|HUMAN_REPLAY_A/g) ?? []),
+      'the accepted say and report occur once in FIFO order across HTTP POST bodies').toEqual(order);
+    expect(durableReports(runId)).toEqual([]);
+    expect(deferredCount(runId)).toBe(0);
+    expect(transcript(runId)).toEqual([HOLD_INSTRUCTION, HUMAN_A]);
+    expect(store.readEvents(runId)).toContainEqual(expect.objectContaining({
+      type: 'user-message', stepId: 'continue-1', text: HOLD_INSTRUCTION,
+    }));
+    expect(store.readEvents(runId).filter((event) => event.type === 'note' && String(event.message).startsWith('report received from task')))
+      .toHaveLength(1);
   }, 30_000);
 
   it.each([
