@@ -203,6 +203,26 @@ const server = createServer((req, res) => {
         return;
       }
 
+      if (promptText.includes('#hold-post') || promptText.includes('#delayed-post')) {
+        send({ type: 'message.updated', properties: { info: info({}) } });
+        send({
+          type: 'message.part.updated',
+          properties: {
+            part: {
+              id: `prt_wait_post${suffix()}`, messageID: MESSAGE_ID, sessionID: SESSION_ID,
+              type: 'text', text: 'Waiting for the prompt response.', time: { start: 1, end: 2 },
+            },
+          },
+        });
+        if (promptText.includes('#hold-post')) return;
+        setTimeout(() => {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ info: info({}), parts: [] }));
+          send({ type: 'session.idle', properties: { sessionID: SESSION_ID } });
+        }, 300);
+        return;
+      }
+
       if (promptText.includes('#limit-cost') || promptText.includes('#fail-cost')) {
         const limit = promptText.includes('#limit-cost');
         const error = limit
@@ -260,6 +280,9 @@ const server = createServer((req, res) => {
         });
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ info: info({}), parts: [] }));
+        if (promptText.includes('#idle-while-asking')) {
+          send({ type: 'session.idle', properties: { sessionID: SESSION_ID } });
+        }
         return;
       }
 
@@ -296,6 +319,9 @@ const server = createServer((req, res) => {
         });
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ info: info({}), parts: [] }));
+        if (promptText.includes('#idle-while-asking')) {
+          send({ type: 'session.idle', properties: { sessionID: SESSION_ID } });
+        }
         return;
       }
 
@@ -430,13 +456,15 @@ const server = createServer((req, res) => {
               messageID: MESSAGE_ID,
               sessionID: SESSION_ID,
               type: 'text',
-              text: 'Done.',
+              text: promptText.includes('#cez-done') ? 'CEZ:DONE' : 'Done.',
               time: { start: 1760000000500, end: 1760000000600 },
             },
           },
         });
       }, 30);
-      if (script !== 'no-idle') {
+      // A normal follow-up POST does not finish a turn still waiting on a
+      // native reply. The native reply handler emits that turn's idle.
+      if (script !== 'no-idle' && pendingQuestion === null && pendingPermissions.size === 0) {
         setTimeout(() => send({ type: 'session.idle', properties: { sessionID: SESSION_ID } }), 90);
       }
       return;

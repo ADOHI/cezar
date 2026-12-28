@@ -7,11 +7,12 @@ import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AgentEvent } from './agent-runner.ts';
+import type { AgentEvent, ContentBlock } from './agent-runner.ts';
 import type { UiEvent } from './ui-events.ts';
 import { parseUsageLimit } from './usage-limit.ts';
 import { agentTmpDir } from '../runs/agent-tmpdir.ts';
 import { provisionSkills } from '../skills-provision.ts';
+import { removeTempDir } from '../test-fixtures/remove-temp-dir.testkit.ts';
 import {
   KILL_GRACE_MS,
   OpencodeServerRunner,
@@ -512,6 +513,19 @@ describe('dc1a91a6 a server with neither the 2.x probe nor the 1.x session route
   }, 30_000);
 });
 
+function record(): { events: AgentEvent[]; onEvent: (e: AgentEvent) => void } {
+  const events: AgentEvent[] = [];
+  return { events, onEvent: (e) => events.push(e) };
+}
+
+const types = (events: AgentEvent[]): string[] => events.map((e) => e.type);
+const notes = (events: AgentEvent[]): string[] =>
+  events.filter((e): e is Extract<AgentEvent, { type: 'note' }> => e.type === 'note').map((e) => e.message);
+const errors = (events: AgentEvent[]): string[] =>
+  events.filter((e): e is Extract<AgentEvent, { type: 'error' }> => e.type === 'error').map((e) => e.message);
+const textIndex = (events: AgentEvent[], needle: string): number =>
+  events.findIndex((e) => e.type === 'text' && e.text.includes(needle));
+
 /**
  * #897 — an OpenCode turn that runs longer than five minutes used to park the
  * run under "Needs you".
@@ -535,19 +549,6 @@ describe('#897 a turn that outlives its prompt POST', () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
-
-  function record(): { events: AgentEvent[]; onEvent: (e: AgentEvent) => void } {
-    const events: AgentEvent[] = [];
-    return { events, onEvent: (e) => events.push(e) };
-  }
-
-  const types = (events: AgentEvent[]): string[] => events.map((e) => e.type);
-  const notes = (events: AgentEvent[]): string[] =>
-    events.filter((e): e is Extract<AgentEvent, { type: 'note' }> => e.type === 'note').map((e) => e.message);
-  const errors = (events: AgentEvent[]): string[] =>
-    events.filter((e): e is Extract<AgentEvent, { type: 'error' }> => e.type === 'error').map((e) => e.message);
-  const textIndex = (events: AgentEvent[], needle: string): number =>
-    events.findIndex((e) => e.type === 'text' && e.text.includes(needle));
 
   /** Resolves once `count` `turn-end` events have been seen. */
   function afterTurnEnds(events: AgentEvent[], count: number, timeoutMs = 10_000): Promise<void> {
@@ -1152,6 +1153,268 @@ describe('a session.status retry the turn cannot outwait', () => {
     expect(errors(events)).toEqual([]);
     expect(events.some((e) => e.type === 'turn-end')).toBe(true);
   }, 30_000);
+});
+
+describe('native OpenCode input isolation', () => {
+  const mockBin = fileURLToPath(new URL('./__fixtures__/opencode/mock-opencode-serve.mjs', import.meta.url));
+
+  it.each([
+    {
+      kind: 'question',
+      prompt: 'pick one #question',
+      requestId: 'opencode-que_mock_1',
+      reportText: 'Approach: Approach A',
+      answer: 'Approach: Approach B',
+      options: undefined,
+      expected: 'question answered {"answers":[["Approach B"]]}',
+      replyRoute: 'POST /question/que_mock_1/reply',
+    },
+    {
+      kind: 'permission',
+      prompt: 'write it #permission /home/u/probe.txt',
+      requestId: 'opencode-permission-per_mock_1',
+      reportText: 'Always allow',
+      answer: 'Allow once',
+      options: { userAuthored: true },
+      expected: 'permission once',
+      replyRoute: 'POST /permission/per_mock_1/reply',
+    },
+  ])('defers engine and replayed human input at a native OpenCode $kind', async ({ prompt, requestId, reportText, answer, options, expected, replyRoute }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'cezar-opencode-native-input-'));
+    const prompts = join(dir, 'prompts.ndjson');
+    const requests = join(dir, 'requests.log');
+    const asks: string[] = [];
+    const events: AgentEvent[] = [];
+    const report: ContentBlock[] = [{ type: 'text', text: reportText }];
+    const session = new OpencodeServerRunner({ bin: mockBin, timeoutMs: 12_000 }).startSession({
+      userPrompt: prompt,
+      cwd: dir,
+      env: { MOCK_PROMPTS_FILE: prompts, MOCK_REQUESTS_FILE: requests },
+    }, (event) => events.push(event), {
+      canAskPermission: () => true,
+      onUiEvent: (event) => {
+        if (event.type === 'ask.requested') asks.push(event.requestId);
+      },
+    });
+    const settled = session.result.catch(() => undefined);
+    try {
+      await expect.poll(() => asks, { timeout: 5_000 }).toEqual([requestId]);
+      const onReplayDelivery = vi.fn();
+      const replayOptions = { userAuthored: true, allowNativeReply: false, onDelivery: onReplayDelivery };
+      expect(session.sendMessage(report, { userAuthored: false, allowNativeReply: true })).toBe(false);
+      expect(session.sendMessage(report, replayOptions)).toBe(false);
+      expect(onReplayDelivery).not.toHaveBeenCalled();
+      const content: ContentBlock[] = [{ type: 'text', text: answer }];
+      const accepted = options ? session.sendMessage(content, options) : session.sendMessage(content);
+      expect(accepted).toBe(true);
+      await expect.poll(() => events.filter((event) => event.type === 'turn-end').length, { timeout: 5_000 }).toBe(1);
+      expect(events).toContainEqual({ type: 'text', text: expected });
+      expect(session.sendMessage(report, replayOptions)).toBe(true);
+      await expect.poll(() => events.filter((event) => event.type === 'turn-end').length, { timeout: 5_000 }).toBe(2);
+      await expect.poll(() => onReplayDelivery.mock.calls, { timeout: 5_000 }).toEqual([[true]]);
+      session.end();
+      await session.result;
+
+      expect(readFileSync(prompts, 'utf8').trim().split('\n').map((line) => JSON.parse(line))).toEqual([prompt, reportText]);
+      const replies = readFileSync(requests, 'utf8').split('\n').filter((line) => /^POST \/(permission|question)\//.test(line));
+      expect(replies).toEqual([replyRoute]);
+    } finally {
+      if (session.open) session.interrupt();
+      await settled;
+      await removeTempDir(dir);
+    }
+  }, 25_000);
+
+  it.each([
+    {
+      marker: '#question',
+      queuedHumanText: 'Approach A',
+      reportText: 'Approach: Approach A',
+      answer: 'Approach: Approach B',
+      expectedReply: 'question answered {"answers":[["Approach B"]]}',
+      replyRoute: 'POST /question/que_mock_1/reply',
+    },
+    {
+      marker: '#permission /home/u/probe.txt',
+      queuedHumanText: 'Permission: Always allow',
+      reportText: 'Always allow',
+      answer: 'Allow once',
+      expectedReply: 'permission once',
+      replyRoute: 'POST /permission/per_mock_1/reply',
+    },
+  ])('isolates queued fresh and replayed human input and a report when $marker arrives during ready', async ({
+    marker, queuedHumanText, reportText, answer, expectedReply, replyRoute,
+  }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'cezar-opencode-queued-input-'));
+    const prompts = join(dir, 'prompts.ndjson');
+    const requests = join(dir, 'requests.log');
+    const userPrompt = `${marker} #idle-while-asking`;
+    const humanReceipts: boolean[] = [];
+    const replayReceipts: boolean[] = [];
+    const reportReceipts: boolean[] = [];
+    const answerReceipts: boolean[] = [];
+    const asks: string[] = [];
+    const { events, onEvent } = record();
+    const messageRoute = 'POST /session/ses_mock_1/message';
+    const inputRequests = () => readFileSync(requests, 'utf8').split('\n').filter((line) =>
+      line === messageRoute || /^POST \/(permission|question)\//.test(line));
+    const report: ContentBlock[] = [{ type: 'text', text: reportText }];
+    const reportOptions = { userAuthored: false, onDelivery: (delivered: boolean) => reportReceipts.push(delivered) };
+    const session = new OpencodeServerRunner({ bin: mockBin, timeoutMs: 10_000 }).startSession({
+      userPrompt, cwd: dir, env: { MOCK_PROMPTS_FILE: prompts, MOCK_REQUESTS_FILE: requests },
+    }, onEvent, {
+      canAskPermission: () => true,
+      onUiEvent: (event) => {
+        if (event.type === 'ask.requested') asks.push(event.requestId);
+      },
+    });
+    try {
+      expect(session.sendMessage([{ type: 'text', text: queuedHumanText }], {
+        userAuthored: true, onDelivery: (delivered) => humanReceipts.push(delivered),
+      })).toBe(true);
+      expect(session.sendMessage(report, {
+        userAuthored: true, allowNativeReply: false, onDelivery: (delivered) => replayReceipts.push(delivered),
+      })).toBe(true);
+      expect(session.sendMessage(report, reportOptions)).toBe(true);
+      expect(asks).toEqual([]);
+      await expect.poll(() => asks, { timeout: 4_000 }).toHaveLength(1);
+      await expect.poll(() => reportReceipts, { timeout: 4_000 }).toEqual([false]);
+      await expect.poll(() => replayReceipts, { timeout: 4_000 }).toEqual([false]);
+      await expect.poll(() => humanReceipts, { timeout: 4_000 }).toEqual([true]);
+      expect(session.sendMessage(report, reportOptions)).toBe(false);
+      expect(inputRequests()).toEqual([messageRoute, messageRoute]);
+      expect(types(events).filter((type) => type === 'turn-end')).toHaveLength(1);
+
+      expect(session.sendMessage([{ type: 'text', text: answer }], {
+        userAuthored: true, onDelivery: (delivered) => answerReceipts.push(delivered),
+      })).toBe(true);
+      await expect.poll(() => answerReceipts, { timeout: 4_000 }).toEqual([true]);
+      await expect.poll(() => types(events).filter((type) => type === 'turn-end'), { timeout: 4_000 }).toHaveLength(2);
+      expect(events).toContainEqual({ type: 'text', text: expectedReply });
+      expect(inputRequests()).toEqual([messageRoute, messageRoute, replyRoute]);
+
+      expect(session.sendMessage(report, reportOptions)).toBe(true);
+      await expect.poll(() => reportReceipts, { timeout: 4_000 }).toEqual([false, true]);
+      await expect.poll(() => types(events).filter((type) => type === 'turn-end'), { timeout: 4_000 }).toHaveLength(3);
+      session.end();
+      await session.result;
+
+      expect(inputRequests()).toEqual([messageRoute, messageRoute, replyRoute, messageRoute]);
+      expect(readFileSync(prompts, 'utf8').trim().split('\n').map((line) => JSON.parse(line))).toEqual([
+        userPrompt, queuedHumanText, reportText,
+      ]);
+      expect(humanReceipts).toEqual([true]);
+      expect(replayReceipts).toEqual([false]);
+      expect(answerReceipts).toEqual([true]);
+      expect(reportReceipts).toEqual([false, true]);
+    } finally {
+      session.end();
+      await session.result;
+      await removeTempDir(dir);
+    }
+  }, 15_000);
+});
+
+describe('OpenCode HTTP delivery receipts', () => {
+  const bin = fileURLToPath(new URL('./__fixtures__/opencode/mock-opencode-serve.mjs', import.meta.url));
+
+  it('reports a failed opening POST and declines follow-up input that was queued behind it', async () => {
+    const { events, onEvent } = record();
+    const session = new OpencodeServerRunner({ bin, timeoutMs: 10_000 }).startSession(
+      { userPrompt: '#http-error', cwd: process.cwd() }, onEvent,
+    );
+    const receipts: boolean[] = [];
+    try {
+      expect(session.sendMessage([{ type: 'text', text: 'child report' }], {
+        userAuthored: false, onDelivery: (delivered: boolean) => receipts.push(delivered),
+      })).toBe(true);
+      await session.result;
+      expect(session.openingDelivery).toBeDefined();
+      expect(await session.openingDelivery).toBe(false);
+      expect(receipts).toEqual([false]);
+      expect(errors(events)).toEqual([expect.stringContaining('Provider rejected the configured model')]);
+    } finally {
+      if (session.open) session.interrupt();
+      await session.result;
+    }
+  }, 15_000);
+
+  it('declines a follow-up queued during ready if DONE closes the first turn', async () => {
+    const receipts: boolean[] = [];
+    const { events, onEvent } = record();
+    const session = new OpencodeServerRunner({ bin, timeoutMs: 10_000 }).startSession(
+      { userPrompt: '#cez-done', cwd: process.cwd() }, (event) => {
+        onEvent(event);
+        if (event.type === 'turn-end' && textIndex(events, 'CEZ:DONE') >= 0) session.end();
+      },
+    );
+    try {
+      expect(session.sendMessage([{ type: 'text', text: 'child report' }], {
+        userAuthored: false, onDelivery: (delivered: boolean) => receipts.push(delivered),
+      })).toBe(true);
+      await session.result;
+      expect(await session.openingDelivery).toBe(true);
+      expect(receipts).toEqual([false]);
+      expect(types(events).filter((type) => type === 'turn-end')).toHaveLength(1);
+    } finally {
+      if (session.open) session.interrupt();
+      await session.result;
+    }
+  }, 15_000);
+
+  it('confirms a follow-up only after its POST succeeds and reports a failed follow-up once', async () => {
+    const receipts: boolean[] = [];
+    const beforeResponse: boolean[][] = [];
+    const { events, onEvent } = record();
+    const session = new OpencodeServerRunner({ bin, timeoutMs: 10_000 }).startSession(
+      { userPrompt: 'first', cwd: process.cwd() }, (event) => {
+        onEvent(event);
+        if (event.type === 'text' && event.text === 'Waiting for the prompt response.') {
+          beforeResponse.push([...receipts]);
+        }
+      },
+    );
+    try {
+      const options = { userAuthored: false, onDelivery: (delivered: boolean) => receipts.push(delivered) };
+      await expect.poll(() => types(events).filter((type) => type === 'turn-end').length, { timeout: 4_000 }).toBe(1);
+      expect(session.sendMessage([{ type: 'text', text: 'second #delayed-post' }], options)).toBe(true);
+      expect(receipts).toEqual([]);
+      await expect.poll(() => types(events).filter((type) => type === 'turn-end').length, { timeout: 4_000 }).toBe(2);
+      expect(beforeResponse).toEqual([[]]);
+      await expect.poll(() => receipts, { timeout: 4_000 }).toEqual([true]);
+      expect(session.sendMessage([{ type: 'text', text: 'third #http-error' }], options)).toBe(true);
+      await expect.poll(() => receipts, { timeout: 4_000 }).toEqual([true, false]);
+      await expect.poll(() => notes(events), { timeout: 4_000 }).toEqual([expect.stringContaining('Provider rejected the configured model')]);
+    } finally {
+      session.end();
+      await session.result;
+    }
+    expect(receipts).toEqual([true, false]);
+  }, 15_000);
+
+  it('settles a held opening POST and a queued receipt on end without awaiting the response', async () => {
+    const receipts: boolean[] = [];
+    const { events, onEvent } = record();
+    const session = new OpencodeServerRunner({ bin, timeoutMs: 12_000 }).startSession(
+      { userPrompt: '#hold-post', cwd: process.cwd() }, onEvent,
+    );
+    try {
+      const options = { userAuthored: false, onDelivery: (delivered: boolean) => receipts.push(delivered) };
+      expect(session.sendMessage([{ type: 'text', text: 'child report' }], options)).toBe(true);
+      await expect.poll(() => textIndex(events, 'Waiting for the prompt response.'), { timeout: 4_000 }).toBeGreaterThan(-1);
+      expect(receipts).toEqual([]);
+      session.end();
+      expect(session.sendMessage([{ type: 'text', text: 'closed' }], options)).toBe(false);
+      const settled = session.result.then(() => true);
+      await expect.poll(() => types(events), { timeout: 4_000 }).toContain('done');
+      await settled;
+      expect(await session.openingDelivery).toBe(false);
+      expect(receipts).toEqual([false]);
+    } finally {
+      if (session.open) session.interrupt();
+      await session.result;
+    }
+  }, 15_000);
 });
 
 /** #1652: OpenCode's native `question` tool blocks the session until /question/:id/reply. */

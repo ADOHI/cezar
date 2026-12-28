@@ -46,6 +46,13 @@ describe('OpenCode V1 + V2 runner compatibility', () => {
     expect(events.filter((e) => e.type === 'turn-end')).toHaveLength(1);
   }, 20_000);
 
+  it('confirms a V2 opening prompt while the wait is still pending', async () => {
+    const { session, events } = start('#quiet #wait-drop', false);
+    expect(session.openingDelivery).toBeDefined();
+    expect(await session.openingDelivery).toBe(true);
+    expect(events.filter((event) => event.type === 'turn-end')).toEqual([]);
+  });
+
   it('keeps the V2 session and model for follow-up turns', async () => {
     const { session, events, ui } = start('first', false);
     await expect.poll(() => events.filter((e) => e.type === 'turn-end').length).toBe(1);

@@ -1,4 +1,5 @@
 import type { AgentBackend, AgentEvent, AgentSession, ContentBlock } from '../core/agent-runner.ts';
+import type { DispatchPendingReport } from '@open-mercato/cezar-contract';
 import { isClaudeMissingSessionError } from '../core/claude-cli-runner.ts';
 import { isOpencodeMissingSessionError } from '../core/opencode-server-runner.ts';
 import type { UiEvent } from '../core/ui-events.ts';
@@ -12,6 +13,29 @@ const HELD_UI_EVENTS = new Set<UiEvent['type']>([
   'turn.completed',
   'usage.updated',
 ]);
+
+type MessageOptions = Pick<NonNullable<Parameters<AgentSession['sendMessage']>[1]>, 'userAuthored'>;
+export type ResumeMessage = { content: ContentBlock[]; options?: MessageOptions; report?: DispatchPendingReport };
+
+/** Reports and queued inputs predate any native prompt. Only a fresh human
+ *  send can reply. Legacy runners confirm on admission, OpenCode on POST. */
+export function sendWithDelivery(
+  session: AgentSession,
+  message: ResumeMessage,
+  settle: (delivered: boolean) => void,
+  send = session.sendMessage.bind(session),
+): boolean {
+  if (session.openingDelivery) {
+    return send(message.content, {
+      userAuthored: message.options?.userAuthored !== false,
+      allowNativeReply: false,
+      onDelivery: settle,
+    });
+  }
+  const admitted = send(message.content, message.options);
+  if (admitted) settle(true);
+  return admitted;
+}
 
 /**
  * True only when the backend explicitly says the session being resumed is gone (#1193) — never
@@ -34,9 +58,13 @@ export function isMissingSessionError(message: string, backend: AgentBackend): b
 export class ResumeFallback {
   private pending: boolean;
   private missing = false;
+  private failed = false;
+  private retired = false;
   private held: AgentEvent[] = [];
   private heldUi: UiEvent[] = [];
-  private sent: ContentBlock[][] = [];
+  private sent: ResumeMessage[] = [];
+  private acknowledgements: (() => void)[] = [];
+  private transport?: { session: AgentSession; send: AgentSession['sendMessage'] };
 
   constructor(
     resuming: boolean,
@@ -53,12 +81,13 @@ export class ResumeFallback {
   hold(event: AgentEvent): boolean {
     if (!this.pending) return false;
     if (event.type === 'error') {
+      this.failed = true;
       if (isMissingSessionError(event.message, this.backend)) this.missing = true;
       this.held.push(event);
       return true;
     }
     // Once an error is held, the dying attempt's turn bookkeeping goes with it.
-    if (this.held.length > 0 && (event.type === 'turn-end' || event.type === 'note' || event.type === 'done')) {
+    if (this.failed && (event.type === 'turn-end' || event.type === 'note' || event.type === 'done')) {
       this.held.push(event);
       return true;
     }
@@ -68,30 +97,86 @@ export class ResumeFallback {
       event.type === 'tool-result' ||
       event.type === 'image' ||
       event.type === 'turn-end';
-    if (alive) this.settle();
+    if (alive) this.complete();
     return false;
   }
 
   /** The v2 twin of `hold`: true when `event` was held back. */
   holdUi(event: UiEvent): boolean {
     if (!this.pending) return false;
-    if (HELD_UI_EVENTS.has(event.type)) {
+    if (event.type === 'session.error' && event.fatal) {
+      this.failed = true;
+      if (isMissingSessionError(event.message, this.backend)) this.missing = true;
+    }
+    if (HELD_UI_EVENTS.has(event.type) || this.failed) {
       this.heldUi.push(event);
       return true;
     }
-    this.settle();
+    this.complete();
     return false;
   }
 
-  /** Remember what the user sends while the resume is unproven, to replay into a fresh session. */
+  /** Keep the provenance of follow-ups sent before the resume was proven. */
   track(session: AgentSession): AgentSession {
     const send = session.sendMessage.bind(session);
-    session.sendMessage = (content) => {
-      const delivered = send(content);
-      if (delivered && this.pending) this.sent.push(content);
-      return delivered;
+    this.transport = { session, send };
+    session.sendMessage = (content, options) => {
+      const message = {
+        content,
+        options: options && { userAuthored: options.userAuthored },
+      };
+      let failed = false;
+      const confirmed = options?.onDelivery;
+      const admitted = send(content, options && confirmed ? {
+        ...options,
+        onDelivery: (delivered) => {
+          failed = !delivered;
+          const index = this.sent.indexOf(message);
+          if (failed && index >= 0) this.sent.splice(index, 1);
+          confirmed(delivered);
+        },
+      } : options);
+      if (admitted && !failed && this.pending) this.sent.push(message);
+      return admitted;
     };
     return session;
+  }
+
+  /** Retain durable report identity so a refused replay can be retried. */
+  sendReport(content: ContentBlock[], report: DispatchPendingReport, accept: () => void, failed?: () => void): boolean {
+    return this.sendReplay({ content, options: { userAuthored: false }, report }, accept, (delivered) => {
+      if (!delivered) failed?.();
+    });
+  }
+
+  /** A workflow-owned input stays in that queue until receipt and resume proof. */
+  sendQueued(message: ResumeMessage, accept: () => void, settle: (delivered: boolean) => void): boolean {
+    if (!this.transport) return false;
+    const { session, send } = this.transport;
+    return sendWithDelivery(session, message, (delivered) => {
+      if (!delivered) settle(false);
+      else this.acceptWhenProven(() => {
+        accept();
+        settle(true);
+      });
+    }, send);
+  }
+
+  sendReplay(message: ResumeMessage, accept: () => void, settle: (delivered: boolean) => void): boolean {
+    if (!this.transport) return false;
+    const { session, send } = this.transport;
+    const admitted = sendWithDelivery(session, message, (delivered) => {
+      if (delivered && message.report) this.acceptWhenProven(accept);
+      settle(delivered);
+    }, send);
+    if (admitted && this.pending) this.sent.push(message);
+    return admitted;
+  }
+
+  acceptWhenProven(accept: () => void): void {
+    if (this.retired) return;
+    if (this.pending) this.acknowledgements.push(accept);
+    else accept();
   }
 
   /**
@@ -100,9 +185,11 @@ export class ResumeFallback {
    * was held and returns undefined. Fires at most once — the fresh session is never a resume.
    * `failure` is what the session threw: Codex rejects a dead `thread/resume` without an error event.
    */
-  takeFallback(failure?: unknown): ContentBlock[][] | undefined {
+  takeFallback(failure?: unknown): ResumeMessage[] | undefined {
     const thrown = failure instanceof Error ? failure.message : failure === undefined ? '' : String(failure);
     if (this.pending && thrown && isMissingSessionError(thrown, this.backend)) this.missing = true;
+    this.acknowledgements = [];
+    this.retired = true;
     if (!this.missing) {
       this.release();
       return undefined;
@@ -116,9 +203,14 @@ export class ResumeFallback {
     return replay;
   }
 
-  private settle(): void {
+  /** A real event or clean result proves that the resumed session owns its input. */
+  complete(): void {
+    if (!this.pending || this.failed) return;
     this.pending = false;
     this.sent = [];
+    const acknowledgements = this.acknowledgements;
+    this.acknowledgements = [];
+    for (const accept of acknowledgements) accept();
     this.release();
   }
 

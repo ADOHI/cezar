@@ -63,6 +63,7 @@ export function spawnCodexAppServer(
 export class CodexAppServerRpc {
   private nextId = 1;
   private readonly pending = new Map<number, PendingRequest>();
+  private closeError?: Error;
 
   constructor(readonly child: ChildProcessWithoutNullStreams) {
     // A write to a child that already exited reports EPIPE as an async 'error' event, not
@@ -76,6 +77,7 @@ export class CodexAppServerRpc {
   }
 
   request(method: string, params: unknown): Promise<Record<string, unknown>> {
+    if (this.closeError) return Promise.reject(this.closeError);
     const id = this.allocateId();
     const promise = new Promise<Record<string, unknown>>((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
@@ -114,8 +116,13 @@ export class CodexAppServerRpc {
     return identity;
   }
 
-  rejectPending(message = 'codex app-server exited'): void {
-    for (const request of this.pending.values()) request.reject(new Error(message));
+  close(error: Error): void {
+    this.closeError = error;
+    this.rejectPending(error);
+  }
+
+  rejectPending(error: string | Error = 'codex app-server exited'): void {
+    for (const request of this.pending.values()) request.reject(typeof error === 'string' ? new Error(error) : error);
     this.pending.clear();
   }
 

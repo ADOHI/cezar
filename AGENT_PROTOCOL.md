@@ -80,13 +80,40 @@ A live session over one spawned process, alive between turns:
 ```ts
 interface AgentSession {
   result: Promise<AgentRunResult>;   // resolves when the process exits
+  readonly openingDelivery?: Promise<boolean>;
   readonly pid?: number;             // root of the run's process tree (resource telemetry, #348)
-  sendMessage(content: ContentBlock[]): boolean;  // false when closed
+  sendMessage(content: ContentBlock[], options?: {
+    userAuthored: boolean;
+    allowNativeReply?: boolean;
+    onDelivery?: (delivered: boolean) => void;
+  }): boolean;
   end(): void;                       // graceful: end input, SIGTERM→SIGKILL watchdog
   interrupt(): void;                 // hard stop (cancel)
   readonly open: boolean;
 }
 ```
+
+Omit options or pass `{ userAuthored: true }` for human input, including answers
+to native prompts. Pass `{ userAuthored: false }` for engine messages. While a
+Codex `requestUserInput` or an OpenCode question or permission prompt is waiting
+for a human, the runner returns `false` for engine messages without consuming
+the prompt or sending a reply. A closed session also returns `false`. The caller
+can retry an unaccepted message when delivery is safe.
+
+For replayed human input on OpenCode, pass
+`{ userAuthored: true, allowNativeReply: false }`. This preserves human
+authorship and makes the message ineligible to answer a native question or
+permission. An active card causes synchronous rejection. If the card appears
+while the message queues behind the opening turn, OpenCode reports
+`onDelivery(false)` and leaves the card pending. Engine messages are ineligible
+even with `allowNativeReply: true`.
+
+Only OpenCode exposes `openingDelivery`. It resolves to whether the opening
+prompt POST succeeded. On this session, `sendMessage` returning `true` means
+admission, and `onDelivery` reports the outcome once. A successful V1
+`/message`, V2 `/prompt`, or human native reply confirms delivery. Failure
+or closure before confirmation reports `false`. V2's `/wait` and turn events
+have their own lifecycle. Synchronous rejection does not call `onDelivery`.
 
 A termination the runner itself caused is **not** an agent failure (#703).
 `end()` arms a SIGTERM→SIGKILL watchdog for CLIs that ignore EOF, and

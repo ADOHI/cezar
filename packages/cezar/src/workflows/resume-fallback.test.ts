@@ -48,11 +48,109 @@ describe('ResumeFallback', () => {
     // The dying attempt's own turn end is held with its error, not mistaken for life.
     expect(fallback.hold({ type: 'turn-end' })).toBe(true);
     expect(fallback.hold(MISSING)).toBe(true);
-    expect(fallback.takeFallback()).toEqual([text('also update the tests')]);
+    expect(fallback.takeFallback()).toEqual([{ content: text('also update the tests') }]);
     expect(out).toEqual([]);
     // Once only: the fresh session is never a resume.
     expect(fallback.hold(RESULT_ERROR)).toBe(false);
   });
+
+  it('holds report acknowledgements through startup bookkeeping and keeps replay provenance', () => {
+    const { fallback } = guard();
+    const raw = fakeSession();
+    const send = vi.spyOn(raw, 'sendMessage');
+    const session = fallback.track(raw);
+    const openingAccepted = vi.fn();
+    const liveAccepted = vi.fn();
+    const report = {
+      fromRunId: 'child', title: 'Child', at: new Date().toISOString(),
+      report: { status: 'done' as const, result: 'finished', evidence: [], side_effects: [], errors: [], suggestions: [] },
+    };
+    fallback.acceptWhenProven(openingAccepted);
+    expect(fallback.holdUi(TURN_STARTED)).toBe(true);
+    expect(fallback.sendReport(text('report'), report, liveAccepted)).toBe(true);
+    expect(session.sendMessage(text('human'), { userAuthored: true })).toBe(true);
+    expect(send.mock.calls).toEqual([[text('report'), { userAuthored: false }], [text('human'), { userAuthored: true }]]);
+    fallback.hold(RESULT_ERROR);
+    expect(fallback.hold({ type: 'turn-end' })).toBe(true);
+    fallback.hold(MISSING);
+    expect(fallback.takeFallback()).toEqual([
+      { content: text('report'), options: { userAuthored: false }, report },
+      { content: text('human'), options: { userAuthored: true } },
+    ]);
+    expect(openingAccepted).not.toHaveBeenCalled();
+    expect(liveAccepted).not.toHaveBeenCalled();
+  });
+
+  it('acknowledges suspended deliveries once proven alive', () => {
+    const { fallback } = guard();
+    const accepted = vi.fn();
+    fallback.acceptWhenProven(accepted);
+    fallback.holdUi(TURN_STARTED);
+    expect(accepted).not.toHaveBeenCalled();
+    fallback.holdUi(ITEM);
+    fallback.complete();
+    expect(accepted).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves human authorship without treating replay as a new native reply', () => {
+    const { fallback } = guard();
+    const send = vi.fn(() => true);
+    fallback.track({ ...fakeSession(), openingDelivery: Promise.resolve(true), sendMessage: send });
+    const message = { content: text('older human input'), options: { userAuthored: true } };
+    expect(fallback.sendReplay(message, vi.fn(), vi.fn())).toBe(true);
+    expect(send).toHaveBeenCalledWith(message.content, expect.objectContaining({
+      userAuthored: true, allowNativeReply: false,
+    }));
+    fallback.hold(MISSING);
+    expect(fallback.takeFallback()).toEqual([message]);
+  });
+
+  it.each(['receipt before proof', 'proof before receipt', 'failed receipt', 'missing resume'] as const)(
+    'requires delivery and resume proof for a confirmation-capable report (%s)',
+    (order) => {
+      const { fallback } = guard();
+      let receipt: ((delivered: boolean) => void) | undefined;
+      const session: AgentSession = {
+        ...fakeSession(),
+        openingDelivery: Promise.resolve(true),
+        sendMessage(_content, options) {
+          expect(options?.userAuthored).toBe(false);
+          receipt = options?.onDelivery;
+          return true;
+        },
+      };
+      const report = {
+        fromRunId: 'child', title: 'Child', at: new Date().toISOString(),
+        report: { status: 'done' as const, result: 'finished', evidence: [], side_effects: [], errors: [], suggestions: [] },
+      };
+      const accept = vi.fn();
+      const failed = vi.fn();
+      fallback.track(session);
+      expect(fallback.sendReport(text('report'), report, accept, failed)).toBe(true);
+      expect(receipt).toBeDefined();
+      expect(accept).not.toHaveBeenCalled();
+      fallback.holdUi(TURN_STARTED);
+      expect(accept).not.toHaveBeenCalled();
+      if (order === 'missing resume') {
+        fallback.hold(MISSING);
+        expect(fallback.takeFallback()).toEqual([{ content: text('report'), options: { userAuthored: false }, report }]);
+        receipt!(true);
+        expect(accept).not.toHaveBeenCalled();
+      } else if (order === 'failed receipt') {
+        fallback.complete();
+        receipt!(false);
+        expect(accept).not.toHaveBeenCalled();
+        expect(failed).toHaveBeenCalledOnce();
+      } else {
+        if (order === 'receipt before proof') receipt!(true);
+        else fallback.complete();
+        expect(accept).not.toHaveBeenCalled();
+        if (order === 'receipt before proof') fallback.complete();
+        else receipt!(true);
+        expect(accept).toHaveBeenCalledOnce();
+      }
+    },
+  );
 
   it('any other failure releases what was held, v2 first, and offers no fallback', () => {
     const { fallback, out } = guard();

@@ -5,19 +5,20 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentEvent } from './agent-runner.js';
 import type { UiEvent } from './ui-events.ts';
-import { KILL_GRACE_MS } from './claude-cli-runner.js';
+import { EOF_KILL_GRACE_MS, EOF_TERM_GRACE_MS, KILL_GRACE_MS } from './claude-cli-runner.js';
 import { CodexAppServerRunner, codexThreadOverrides, userInputAnswers } from './codex-app-server-runner.js';
 import { recordOwnSignal, resetOwnSignalsForTests } from './process-signals.ts';
 import { RunStore } from '../runs/store.ts';
+import { removeTempDir } from '../test-fixtures/remove-temp-dir.testkit.ts';
 
 const MOCK_BIN = fileURLToPath(
   new URL('./__fixtures__/codex/mock-codex-app-server.mjs', import.meta.url),
 );
 
-type RpcRequest = { method?: string; params?: Record<string, unknown> };
+type RpcRequest = { id?: number | string; method?: string; params?: Record<string, unknown> };
 
 function requestsFrom(file: string): RpcRequest[] {
   if (!existsSync(file)) return [];
@@ -42,17 +43,97 @@ function paramsFor(requests: RpcRequest[], method: string): Record<string, unkno
   return request.params ?? {};
 }
 
-/** Only the escalation tests below swap the child out; every other test in this
- *  file keeps spawning the real mock app-server through the untouched `spawn`. */
-const spawnHook = vi.hoisted(() => ({ override: null as null | (() => unknown) }));
+/** The escalation tests substitute a child. The inherited-pipe tests observe a real spawn. */
+const spawnHook = vi.hoisted(() => ({
+  override: null as null | (() => unknown),
+  observe: null as null | ((child: ChildProcessWithoutNullStreams) => void),
+}));
 
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>();
   return {
     ...actual,
-    spawn: (...args: Parameters<typeof actual.spawn>) =>
-      spawnHook.override ? spawnHook.override() : actual.spawn(...args),
+    spawn: (...args: Parameters<typeof actual.spawn>) => {
+      if (spawnHook.override) return spawnHook.override();
+      const child = actual.spawn(...args);
+      spawnHook.observe?.(child as ChildProcessWithoutNullStreams);
+      return child;
+    },
   };
+});
+
+describe('normal app-server exit with inherited pipes', () => {
+  it.each([
+    { scenario: 'successful turn', code: 0, stderrOnly: false, duringInitialize: false },
+    { scenario: 'nonzero exit with stderr alone held open', code: 27, stderrOnly: true, duringInitialize: false },
+    { scenario: 'nonzero exit with initialize pending', code: 28, stderrOnly: false, duringInitialize: true },
+  ])('drains output and settles after $scenario', async ({ code, stderrOnly, duringInitialize }) => {
+    const dir = mkdtempSync(join(tmpdir(), 'cez-codex-drain-'));
+    const pidFile = join(dir, 'descendant.pid');
+    const events: AgentEvent[] = [];
+    const ui: UiEvent[] = [];
+    let child!: ChildProcessWithoutNullStreams;
+    let exited = false;
+    let eof = false;
+    let closed = false;
+    spawnHook.observe = (spawned) => {
+      child = spawned;
+      child.once('exit', () => { exited = true; });
+      child.stdout.once('end', () => { eof = true; });
+      child.once('close', () => { closed = true; });
+    };
+    const session = new CodexAppServerRunner({ bin: MOCK_BIN, timeoutMs: 0 }).startSession({
+      userPrompt: 'check the working tree', cwd: process.cwd(),
+      env: {
+        MOCK_CODEX_DESCENDANT_PID_FILE: pidFile,
+        MOCK_CODEX_EXIT_CODE: String(code),
+        ...(stderrOnly ? { MOCK_CODEX_HOLD_STDERR_ONLY: '1' } : {}),
+        ...(duringInitialize ? { MOCK_CODEX_EXIT_DURING_INITIALIZE: '1' } : {}),
+      },
+    }, (event) => events.push(event), { autoEndAfterFirstTurn: true, onUiEvent: (event) => ui.push(event) });
+    let settled = false;
+    const outcome = session.result.then(
+      (result) => { settled = true; return { result }; },
+      (error: Error) => { settled = true; return { error: error.message }; },
+    );
+
+    try {
+      await expect.poll(() => exited, { timeout: 3_000 }).toBe(true);
+      expect(child.exitCode).toBe(code);
+      expect(process.kill(Number(readFileSync(pidFile, 'utf8')), 0)).toBe(true);
+      expect(session.open).toBe(false);
+      expect(closed).toBe(false);
+      if (!stderrOnly) expect(eof).toBe(false);
+      await expect.poll(() => ({
+        settled, stderrReleased: child.stderr.destroyed, stdoutReleased: child.stdout.destroyed,
+      }), {
+        timeout: 3_000, message: `after direct exit ${code}, the result and both pipes must settle before descendant cleanup`,
+      }).toEqual({ settled: true, stderrReleased: true, stdoutReleased: true });
+
+      if (code === 0) {
+        expect(await outcome).toMatchObject({ result: { text: 'Checking the working tree.', tokensUsed: 1500 } });
+        expect(events.filter((event) => event.type === 'done')).toHaveLength(1);
+      } else {
+        expect(await outcome).toEqual({ error: `codex app-server exited with code ${code} — final mock stderr` });
+        expect(events.filter((event) => event.type === 'error')).toHaveLength(1);
+      }
+      if (!duringInitialize) {
+        expect(events).toContainEqual({ type: 'text', text: 'Checking the working tree.' });
+        expect(ui.filter((event) => event.type === 'turn.completed')).toHaveLength(1);
+      }
+    } finally {
+      spawnHook.observe = null;
+      if (child.exitCode === null && child.signalCode === null) session.interrupt();
+      if (existsSync(pidFile)) {
+        const pid = Number(readFileSync(pidFile, 'utf8'));
+        try { process.kill(pid, 'SIGKILL'); } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+        }
+      }
+      await expect.poll(() => closed, { timeout: 2_000 }).toBe(true);
+      rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+    }
+  }, 10_000);
 });
 
 /**
@@ -636,7 +717,7 @@ describe('SIGTERM→SIGKILL escalation for an app-server that survives SIGTERM',
   function signallableChild(): {
     child: ChildProcessWithoutNullStreams;
     signals: NodeJS.Signals[];
-    exit: (code: number) => void;
+    exit: (code: number | null, signal?: NodeJS.Signals | null) => void;
   } {
     const signals: NodeJS.Signals[] = [];
     const emitter = new EventEmitter();
@@ -655,9 +736,9 @@ describe('SIGTERM→SIGKILL escalation for an app-server that survives SIGTERM',
         return true;
       },
     }) as unknown as ChildProcessWithoutNullStreams;
-    const exit = (code: number) => {
-      Object.assign(child, { exitCode: code });
-      emitter.emit('exit', code, null);
+    const exit = (code: number | null, signal: NodeJS.Signals | null = null) => {
+      Object.assign(child, { exitCode: code, signalCode: signal });
+      emitter.emit('exit', code, signal);
     };
     return { child, signals, exit };
   }
@@ -679,6 +760,7 @@ describe('SIGTERM→SIGKILL escalation for an app-server that survives SIGTERM',
     async (holdStdoutOpen) => {
       const fake = signallableChild();
       const stdout = fake.child.stdout as PassThrough;
+      const stderr = fake.child.stderr as PassThrough;
       spawnHook.override = () => fake.child;
       let firstTurn: () => void = () => {};
       const started = new Promise<void>((resolve) => { firstTurn = resolve; });
@@ -715,13 +797,159 @@ describe('SIGTERM→SIGKILL escalation for an app-server that survives SIGTERM',
         }
       } finally {
         stdout.end();
+        stderr.end();
         await session.result;
         fake.child.stdin.destroy();
-        fake.child.stderr.destroy();
+        stderr.destroy();
         spawnHook.override = null;
       }
     },
   );
+
+  describe('with a fake clock from session creation', () => {
+    let fake: ReturnType<typeof signallableChild>;
+    let stdout: PassThrough;
+    let stderr: PassThrough;
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+      fake = signallableChild();
+      stdout = fake.child.stdout as PassThrough;
+      stderr = fake.child.stderr as PassThrough;
+      spawnHook.override = () => fake.child;
+    });
+
+    afterEach(() => {
+      fake.child.stdin.destroy();
+      stdout.destroy();
+      stderr.destroy();
+      spawnHook.override = null;
+      vi.useRealTimers();
+    });
+
+    function start(answerRequests = false) {
+      const methods: string[] = [];
+      const events: AgentEvent[] = [];
+      const ui: UiEvent[] = [];
+      const settled = vi.fn();
+      fake.child.stdin.on('data', (chunk: Buffer) => {
+        const { id, method } = JSON.parse(chunk.toString()) as { id?: number; method: string };
+        methods.push(method);
+        if (!answerRequests || id === undefined) return;
+        const result = method === 'thread/start'
+          ? { thread: { id: 'thread-1' } }
+          : method === 'turn/start' ? { turn: { id: 'turn-1' } } : {};
+        stdout.write(`${JSON.stringify({ id, result })}\n`);
+      });
+      const session = new CodexAppServerRunner({ bin: 'codex' }).startSession(
+        { userPrompt: 'do it', cwd: process.cwd(), timeoutMs: 0 },
+        (event) => events.push(event),
+        { onUiEvent: (event) => ui.push(event) },
+      );
+      void session.result.then(settled, settled);
+      return { session, events, ui, methods, settled };
+    }
+
+    it.each([
+      { code: 143, signal: null },
+      { code: 137, signal: null },
+      { code: null, signal: 'SIGKILL' },
+    ] as const)('preserves unanswered initialize failure after the EOF watchdog (code $code, signal $signal)', async ({ code, signal }) => {
+      const { session, events, methods, settled } = start();
+      expect(methods).toEqual(['initialize']);
+      stdout.end();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fake.child.stdin.writableEnded).toBe(true);
+      expect(settled).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(EOF_TERM_GRACE_MS);
+      expect(fake.signals).toEqual(['SIGTERM']);
+      if (code !== 143) {
+        await vi.advanceTimersByTimeAsync(EOF_KILL_GRACE_MS);
+        expect(fake.signals).toEqual(['SIGTERM', 'SIGKILL']);
+      }
+      fake.exit(code, signal);
+      stderr.end();
+      await expect(session.result).rejects.toThrow(/^codex app-server exited$/);
+      expect(settled).toHaveBeenCalledTimes(1);
+      expect(events.filter((event) => event.type === 'done')).toEqual([]);
+    });
+
+    it.each([
+      { stop: 'interrupt', code: 143, signals: ['SIGTERM'] },
+      { stop: 'hardStop', code: 137, signals: ['SIGTERM', 'SIGKILL'] },
+    ] as const)('resolves after explicit $stop during unanswered initialize (exit $code)', async ({ stop, code, signals }) => {
+      const { session, events, methods, settled } = start();
+      expect(methods).toEqual(['initialize']);
+      session[stop]!();
+      stdout.end();
+      await vi.advanceTimersByTimeAsync(stop === 'hardStop' ? KILL_GRACE_MS : 0);
+      expect(fake.signals).toEqual(signals);
+      expect(settled).not.toHaveBeenCalled();
+
+      fake.exit(code);
+      stderr.end();
+      await expect(session.result).resolves.toMatchObject({ text: '' });
+      expect(settled).toHaveBeenCalledTimes(1);
+      expect(events).toEqual([
+        { type: 'note', message: expect.stringContaining(`terminated by cezar (code ${code})`) },
+        { type: 'done' },
+      ]);
+    });
+
+    it.each([0, 27])('drains inherited pipes for exactly 1000 ms after exit %i', async (code) => {
+      const { session, events, ui, methods, settled } = start(true);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(methods).toEqual(['initialize', 'initialized', 'thread/start', 'turn/start']);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(session.open).toBe(true);
+      expect(stdout.destroyed).toBe(false);
+      expect(stderr.destroyed).toBe(false);
+      expect(settled).not.toHaveBeenCalled();
+      expect(fake.signals).toEqual([]);
+      expect(events.filter((event) => event.type === 'error' || event.type === 'done')).toEqual([]);
+
+      fake.exit(code);
+      await session.processExited;
+      expect(session.open).toBe(false);
+      expect(session.sendMessage([{ type: 'text', text: 'too late' }])).toBe(false);
+      await vi.advanceTimersByTimeAsync(500);
+      const finalText = 'Final output after direct exit.';
+      stdout.write(`${JSON.stringify({
+        method: 'item/completed',
+        params: { threadId: 'thread-1', item: { type: 'agentMessage', id: 'final', text: finalText } },
+      })}\n`);
+      await vi.advanceTimersByTimeAsync(400);
+      stderr.write('late mock diagnostic\n');
+      await vi.advanceTimersByTimeAsync(99);
+
+      expect(events.filter((event) => event.type === 'text')).toEqual([{ type: 'text', text: finalText }]);
+      expect(ui.filter((event) => event.type === 'item.completed')).toHaveLength(1);
+      expect(stdout.destroyed).toBe(false);
+      expect(stderr.destroyed).toBe(false);
+      expect(settled).not.toHaveBeenCalled();
+      expect(events.filter((event) => event.type === 'error' || event.type === 'done')).toEqual([]);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toHaveBeenCalledTimes(1);
+      const message = 'codex app-server exited with code 27 — late mock diagnostic';
+      if (code === 0) {
+        await expect(session.result).resolves.toMatchObject({ text: finalText, sessionId: 'thread-1' });
+      } else {
+        await expect(session.result).rejects.toThrow(message);
+      }
+      expect(stdout.destroyed).toBe(true);
+      expect(stderr.destroyed).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(settled).toHaveBeenCalledTimes(1);
+      expect(fake.signals).toEqual([]);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(events.filter((event) => event.type === 'error' || event.type === 'done')).toEqual([
+        code === 0 ? { type: 'done' } : { type: 'error', message },
+      ]);
+    });
+  });
 
   it('escalates on the wall-clock timeout even after Node flagged the child as killed', () => {
     withFakeChild((fake) => {
@@ -812,12 +1040,17 @@ describe('SIGTERM→SIGKILL escalation for an app-server that survives SIGTERM',
       await started;
       session.hardStop?.();
       fake.exit(143); // the app-server is gone; stdout stays open, as if a grandchild held it
+      stdout.write(`${JSON.stringify({
+        method: 'item/completed',
+        params: { threadId: 'thread-1', item: { type: 'agentMessage', id: 'final', text: 'Final buffered output.' } },
+      })}\n`);
       await new Promise<void>((resolve) => setImmediate(resolve));
       expect(exited).toBe(true);
       expect(stdout.readableEnded).toBe(false);
 
-      await expect(session.result).resolves.toMatchObject({ sessionId: 'thread-1' });
+      await expect(session.result).resolves.toMatchObject({ sessionId: 'thread-1', text: 'Final buffered output.' });
       expect(stdout.destroyed).toBe(true);
+      expect(fake.child.stderr.destroyed).toBe(true);
     } finally {
       fake.child.stdin.destroy();
       fake.child.stderr.destroy();
@@ -872,6 +1105,48 @@ describe('the artifacts directory under the Codex sandbox (spec 2026-10-22-html-
     });
   });
 });
+
+it('defers an engine message at a native Codex requestUserInput', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cezar-codex-native-input-'));
+  const file = join(dir, 'requests.ndjson');
+  const asks: string[] = [];
+  const events: AgentEvent[] = [];
+  const report = [{ type: 'text', text: 'Child task completed.' }] as const;
+  const session = new CodexAppServerRunner({ bin: MOCK_BIN, timeoutMs: 12_000 }).startSession({
+    userPrompt: 'mock:native-codex-ask',
+    cwd: dir,
+    env: { CEZ_MOCK_CODEX_REQUESTS_FILE: file },
+  }, (event) => events.push(event), {
+    onUiEvent: (event) => {
+      if (event.type === 'ask.requested') asks.push(event.requestId);
+    },
+  });
+  const settled = session.result.catch(() => undefined);
+  try {
+    await expect.poll(() => asks, { timeout: 5_000 }).toEqual(['codex-ask-1']);
+    expect(session.sendMessage([...report], { userAuthored: false })).toBe(false);
+    expect(session.sendMessage([{ type: 'text', text: 'Library: Vitest' }], { userAuthored: true })).toBe(true);
+    await expect.poll(() => events.filter((event) => event.type === 'turn-end').length, { timeout: 5_000 }).toBe(1);
+    expect(session.sendMessage([...report], { userAuthored: false })).toBe(true);
+    await expect.poll(() => events.filter((event) => event.type === 'turn-end').length, { timeout: 5_000 }).toBe(2);
+    session.end();
+    await session.result;
+
+    const requests = requestsFrom(file);
+    expect(requests.filter((frame) => frame.id === 'ask-1')).toEqual([
+      { id: 'ask-1', result: { answers: { library: { answers: ['Vitest'] } } } },
+    ]);
+    expect(requests.filter((frame) => frame.method === 'turn/start').map((frame) => frame.params?.input)).toMatchObject([
+      [{ type: 'text', text: 'mock:native-codex-ask' }],
+      report,
+    ]);
+    expect(requests.some((frame) => frame.method === 'turn/steer')).toBe(false);
+  } finally {
+    if (session.open) session.interrupt();
+    await settled;
+    await removeTempDir(dir);
+  }
+}, 25_000);
 
 describe('userInputAnswers — the ask card answer read back for requestUserInput', () => {
   const questions = [

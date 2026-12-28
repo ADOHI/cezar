@@ -324,12 +324,25 @@ export interface SessionOptions {
 export interface AgentSession {
   /** Resolves when the backend process exits — the session is fully over. */
   result: Promise<AgentRunResult>;
+  /** On confirmation-capable sessions, resolves to whether the opening prompt POST succeeded.
+   *  Its presence also signals support for sendMessage's onDelivery callback. */
+  readonly openingDelivery?: Promise<boolean>;
   /** OS pid of the spawned backend process — the root of the run's process
    *  tree (agents spawn Bash children under it). Absent when the spawn
    *  failed before a pid existed. Feeds live resource telemetry (#348). */
   readonly pid?: number;
-  /** Write a user message into the live session. False when it is closed. */
-  sendMessage(content: ContentBlock[]): boolean;
+  /** Admit a message to the live session. Omitted options allow human answers.
+   *  False if the session is closed or a native prompt is waiting and the message
+   *  is ineligible to answer. Engine messages are always ineligible. OpenCode
+   *  callers can also opt human messages out with `allowNativeReply: false`.
+   *  Synchronous rejection skips the callback. On confirmation-capable sessions, true
+   *  means queued, and onDelivery reports once whether the prompt or native
+   *  reply was confirmed. Failure or closure before confirmation reports false. */
+  sendMessage(content: ContentBlock[], options?: {
+    userAuthored: boolean;
+    allowNativeReply?: boolean;
+    onDelivery?: (delivered: boolean) => void;
+  }): boolean;
   /** Graceful close: end input, then a SIGTERM→SIGKILL watchdog. */
   end(): void;
   /** Hard stop (used by cancel). */
