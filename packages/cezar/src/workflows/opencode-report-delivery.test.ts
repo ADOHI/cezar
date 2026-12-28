@@ -58,7 +58,7 @@ describe('OpenCode dispatch report delivery over HTTP', () => {
   let manager: RunManager;
   let started = false;
 
-  function setup(plans: string[]): void {
+  function setup(plans: string[], idleTimeoutMinutes?: number): void {
     root = mkdtempSync(join(tmpdir(), 'cez-opencode-report-'));
     const git = (args: string[]) => execFileSync('git', args, { cwd: root, timeout: 5_000, stdio: 'pipe' });
     git(['init', '-q', '-b', 'main']);
@@ -72,7 +72,7 @@ describe('OpenCode dispatch report delivery over HTTP', () => {
     vi.stubEnv('CEZ_OPENCODE_BIN', bin);
     store = RunStore.open(join(root, '.ai', 'cezar'));
     manager = new RunManager(store, root, {
-      semaphore: new WorkspaceSemaphore({ initial: { maxParallel: 1, autoResumeOnUsageLimit: false } }),
+      semaphore: new WorkspaceSemaphore({ initial: { maxParallel: 1, autoResumeOnUsageLimit: false, idleTimeoutMinutes } }),
     });
     started = true;
   }
@@ -239,6 +239,121 @@ describe('OpenCode dispatch report delivery over HTTP', () => {
     expect(transcript(runId)).toEqual([...authored, LATER_INSTRUCTION]);
     expect(events().filter((event) => event.kind === 'unexpected')).toEqual([]);
   }
+
+  it.each(['transient', 'permanent'])('recovers live HTTP 422 at idle timeout zero (%s)', async (scenario) => {
+    setup(['live-422', ...Array<string>(scenario === 'permanent' ? 3 : 2).fill('retry-live-422')], 0);
+    const runId = start();
+    const runEvents = () => store.readEvents(runId);
+    await expect.poll(() => store.getRun(runId)?.status, STARTUP).toBe('waiting');
+    expect(runEvents()).toContainEqual(expect.objectContaining({
+      type: 'session.started', backend: 'opencode',
+    }));
+    expect(runEvents().filter(({ type }) => type === 'turn.completed')).toHaveLength(1);
+    const session = manager['active'].get(runId)?.session;
+    expect(session?.open).toBe(true);
+    expect(runEvents().filter(({ type }) => type === 'session.ended')).toEqual([]);
+    expect(receipts(1)).toEqual([{ turn: 1, status: 200 }]);
+    expect(prompts(1)[0]).toMatchObject({ method: 'POST', url: '/api/session/ses_reports_1/prompt', text: expect.stringContaining('Start the dispatch parent') });
+
+    expect(say(runId, HUMAN_A)).toBe('sent');
+    await expect.poll(() => prompts(1).slice(1).map(({ text }) => text), POLL).toEqual([HUMAN_A]);
+    expect(deferredCount(runId)).toBe(1);
+    expect(transcript(runId)).toEqual([]);
+
+    // Submit B through the same ladder the server uses, on the runner-confirmed
+    // refusal and before the old session can finish tearing down.
+    const observeRefusal = vi.fn(() => ({
+      session: manager['active'].get(runId)?.session,
+      rejected: say(runId, HUMAN_B) === 'refused',
+      deferred: deferredCount(runId),
+      transcript: transcript(runId),
+      pending: manager['resumeReplay'].get(runId)?.map((item) => 'input' in item ? item.input : item.options),
+    }));
+    const onEvent = ({ runId: eventRunId, event }: { runId: string; event: RunEvent }) => {
+      if (eventRunId !== runId || (event.type !== 'note' && event.type !== 'error') || typeof event.message !== 'string' ||
+        !event.message.includes('422') || !event.message.includes('Live human prompt rejected by fixture')) return;
+      store.off('event', onEvent);
+      observeRefusal();
+    };
+    store.on('event', onEvent);
+    release('refuse-live-a');
+    await expect.poll(() => observeRefusal.mock.calls.length, POLL).toBe(1);
+    const observed = observeRefusal.mock.results[0]?.value;
+    expect(observed?.session).toBe(session);
+    expect(observed).toMatchObject({
+      rejected: false, deferred: 2, transcript: [],
+      pending: [[{ type: 'text', text: HUMAN_A }], [{ type: 'text', text: HUMAN_B }]],
+    });
+    expect(receipts(1)).toEqual([{ turn: 1, status: 200 }, { turn: 2, status: 422 }]);
+    expect(prompts(1).slice(1).map(({ text }) => text)).toEqual([HUMAN_A]);
+
+    const pendingEvidence = () => ({
+      originalOpen: session?.open,
+      sameSession: manager['active'].get(runId)?.session === session,
+      blockedByReplayRefused: manager['active'].get(runId)?.replayRefused === session,
+      status: store.getRun(runId)?.status,
+      error: store.getRun(runId)?.error,
+      trace: events().map(({ instance, kind }) => `${instance}/${kind}`),
+      receipts: receipts(1),
+      prompts: prompts(1).map(({ text }) => text.includes('Start the dispatch parent') ? 'Start the dispatch parent' : text),
+      userRows: transcript(runId), deferred: deferredCount(runId),
+      notice: runEvents().filter((event) => (event.type === 'note' || event.type === 'error') &&
+        typeof event.message === 'string' && event.message.includes('Live human prompt rejected by fixture')).map(({ message }) => message),
+    });
+    if (scenario === 'transient') release('lift-live-422');
+    try {
+      await expect.poll(() => prompts(2).length, STARTUP).toBe(1);
+    } catch (err) {
+      console.error('Live HTTP 422 recovery evidence', JSON.stringify(pendingEvidence()));
+      throw err;
+    }
+    await settled(runId, 1, 1);
+    expect(runEvents()).toContainEqual(expect.objectContaining({
+      type: 'error', message: expect.stringContaining('OpenCode did not deliver the queued user input'),
+    }));
+    expect(prompts(2)[0]!.text).toContain(HUMAN_A);
+    expect(prompts(2)[0]!.text).not.toContain(HUMAN_B);
+    expect(receipts(2)).toEqual([]);
+    expect(deferredCount(runId)).toBe(2);
+    expect(transcript(runId)).toEqual([]);
+    release('receipt-2-1');
+    await settled(runId, 2, 2);
+
+    if (scenario === 'permanent') {
+      await expect.poll(() => manager.isActive(runId), POLL).toBe(false);
+      expect(store.getRun(runId)?.status).toBe('failed');
+      expect(receipts(2)).toEqual([{ turn: 1, status: 422 }]);
+      expect(deferredCount(runId)).toBe(2);
+      expect(transcript(runId)).toEqual([]);
+      expect(runEvents()).toContainEqual(expect.objectContaining({
+        type: 'lifecycle', message: expect.stringContaining('still pending for the next Continue'),
+      }));
+      await sleep(500);
+      expect(events(3)).toEqual([]);
+      // The notice names a working recovery action. Retry without retyping A or B.
+      release('lift-live-422');
+      expect(manager.continueRun(runId)).toEqual({ ok: true });
+      await expect.poll(() => prompts(3).length, STARTUP).toBe(1);
+      await confirmPrompt(prompts(3)[0]!);
+      await settled(runId, 3, 3);
+    } else {
+      expect(receipts(2)).toEqual([{ turn: 1, status: 200 }]);
+    }
+
+    const last = scenario === 'permanent' ? 4 : 3;
+    await expect.poll(() => prompts(last).length, STARTUP).toBe(1);
+    await confirmPrompt(prompts(last)[0]!);
+    await settled(runId, last, last);
+    await verifyNoExtraWake(runId, last);
+    const successfulInputs = events().flatMap((event) => event.kind === 'prompt' &&
+      receipts(event.instance).some(({ turn, status }) => turn === event.turn && status === 200)
+      ? event.text.match(/HUMAN_REPLAY_[AB]/g) ?? [] : []);
+    expect(successfulInputs).toEqual([HUMAN_A, HUMAN_B]);
+    expect(runEvents().filter(({ type }) => type === 'user-message')).toMatchObject([
+      { type: 'user-message', text: HUMAN_A }, { type: 'user-message', text: HUMAN_B },
+    ]);
+    expect(existsSync(deferredMarker(runId))).toBe(false);
+  }, 35_000);
 
   it('keeps opening reports durable when its first prompt POST loses the connection', async () => {
     setup(['drop-first', 'hold-receipt', 'done']);

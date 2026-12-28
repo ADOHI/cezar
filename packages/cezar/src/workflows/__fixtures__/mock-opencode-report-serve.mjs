@@ -38,7 +38,8 @@ function finishTurn(sessionID, turn) {
   const emit = (type, data = {}) => stream.write(`data: ${JSON.stringify({ type, data: { ...base, ...data } })}\n\n`);
   emit('session.execution.started');
   emit('session.step.started', { agent: 'build', model: { id: 'report-model', providerID: 'mock' }, started: Date.now() });
-  emit('session.text.ended', { ordinal: 0, text: 'Mock turn complete.\n\nCEZ:DONE' });
+  const text = plan === 'live-422' ? 'Mock turn complete.' : 'Mock turn complete.\n\nCEZ:DONE';
+  emit('session.text.ended', { ordinal: 0, text });
   emit('session.execution.succeeded');
   emit('session.idle');
 }
@@ -76,6 +77,9 @@ const server = createServer(async (req, res) => {
       const { text } = JSON.parse(body);
       const turn = ++promptCount;
       log({ kind: 'prompt', method, url, text, turn });
+      const rejectsA = (plan === 'live-422' || plan === 'retry-live-422') && text.includes('HUMAN_REPLAY_A');
+      if (plan === 'live-422' && rejectsA) await gate('refuse-live-a');
+      if (plan === 'retry-live-422') await gate(`receipt-${instance}-${turn}`);
       if (plan === 'hold-sequenced-receipt' || plan === 'hold-fallback-wait') await gate(`receipt-${instance}-${turn}`);
       else if (plan === 'drop-first' || plan.endsWith('-receipt') || plan === 'hold-rejected-prompt') await gate();
       if (plan === 'drop-first') {
@@ -85,6 +89,9 @@ const server = createServer(async (req, res) => {
         return;
       }
       res.once('finish', () => log({ kind: 'response', turn, status: res.statusCode }));
+      if (rejectsA && !existsSync(join('.git', 'opencode-release-lift-live-422'))) {
+        return answer(res, 422, { error: 'Live human prompt rejected by fixture' });
+      }
       if (plan === 'hold-rejected-prompt') return answer(res, 422, { error: 'Prompt rejected by fixture' });
       answer(res, 200, { data: { id: `in_${turn}`, sessionID: prompt[1], type: 'user' } });
       return;

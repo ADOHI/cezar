@@ -374,7 +374,8 @@ class OpencodeSession implements AgentSession {
           confirm?.(false);
           return;
         }
-        return this.prompt(text, confirm);
+        const queuedUserInput = confirm !== undefined && options?.userAuthored === true && options.allowNativeReply === false;
+        return this.prompt(text, confirm, queuedUserInput);
       })
       .catch((err: unknown) => {
         confirm?.(false);
@@ -835,7 +836,7 @@ class OpencodeSession implements AgentSession {
    * always used, with `armTurnGrace()` as the bounded way out when no such
    * signal is coming.
    */
-  private async prompt(text: string, confirm?: (delivered: boolean) => void): Promise<void> {
+  private async prompt(text: string, confirm?: (delivered: boolean) => void, queuedUserInput = false): Promise<void> {
     if (!this.sessionId || !this.serverOpen) {
       confirm?.(false);
       return;
@@ -868,9 +869,11 @@ class OpencodeSession implements AgentSession {
     const id = parseModelIdentity(this.spec.model);
     if (id) body.model = { providerID: id.provider, modelID: id.model };
     let failure: unknown;
+    let acknowledged = false;
     try {
       if (this.apiVersion === 2) {
         await this.http('POST', `/api/session/${this.sessionId}/prompt`, { text });
+        acknowledged = true;
         confirm?.(true);
         // V2 admits input immediately. Only the agent loop's wait/idle, NOT
         // the prompt acknowledgement or a quiet five seconds, ends the turn.
@@ -882,6 +885,15 @@ class OpencodeSession implements AgentSession {
       }
     } catch (err) {
       confirm?.(false);
+      // A refused queued input still owns the FIFO head. Retire this session
+      // so the workflow can retry that head through its receipt-gated continuation.
+      // A failed wait after admission cannot justify retrying the input.
+      if (queuedUserInput && !acknowledged && err instanceof OpencodeStatusError && err.status === 422 &&
+        generation === this.turnGeneration && this.serverOpen && !this.hasPendingNativePrompt()) {
+        this.emit({ type: 'error', message: `OpenCode did not deliver the queued user input: ${err.message}` });
+        if (this.serverOpen) this.interrupt();
+        return;
+      }
       // A transport drop on a session the event bus still shows alive is no
       // evidence about the agent — swallow it and keep listening. Anything
       // else (an HTTP status, a dead server) is a real failure and is raised
