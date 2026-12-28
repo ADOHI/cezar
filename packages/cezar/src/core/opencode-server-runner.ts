@@ -174,6 +174,7 @@ export function unsupportedServerMessage(status: number): string {
 /** One live `opencode serve` process driving a single session. */
 class OpencodeSession implements AgentSession {
   readonly result: Promise<AgentRunResult>;
+  readonly openingDelivery: Promise<boolean>;
 
   private child!: ChildProcessWithoutNullStreams;
   private serverPort!: number;
@@ -194,6 +195,7 @@ class OpencodeSession implements AgentSession {
   private ready!: Promise<void>;
   private exited!: Promise<void>;
   private readonly sse = new AbortController();
+  private readonly pendingDeliveries = new Set<(delivered: boolean) => void>();
   private readonly toolCalls: AgentToolCallRecord[] = [];
   private readonly textChunks: string[] = [];
   /** Per text-part cursor so only newly-appended text is buffered (deltas). */
@@ -273,10 +275,14 @@ class OpencodeSession implements AgentSession {
       this.interrupt();
     });
 
+    let confirmOpening!: (delivered: boolean) => void;
+    this.openingDelivery = new Promise((resolve) => {
+      confirmOpening = this.trackDelivery(resolve);
+    });
     this.ready = (async () => {
       this.baseUrl = await urlReady;
       await this.detectApiVersion();
-      await this.bootstrap();
+      await this.bootstrap(confirmOpening);
     })();
 
     this.result = (async (): Promise<AgentRunResult> => {
@@ -293,8 +299,9 @@ class OpencodeSession implements AgentSession {
       } finally {
         this.deadline.clear();
         if (this.autoEndTimer) clearTimeout(this.autoEndTimer);
-        this.sse.abort();
         this.serverOpen = false;
+        this.failPendingDeliveries();
+        this.sse.abort();
         this.terminate();
       }
 
@@ -328,31 +335,45 @@ class OpencodeSession implements AgentSession {
     return this.child.pid;
   }
 
-  sendMessage(content: ContentBlock[], options?: { userAuthored: boolean }): boolean {
+  sendMessage(content: ContentBlock[], options?: { userAuthored: boolean; onDelivery?: (delivered: boolean) => void }): boolean {
     if (!this.serverOpen) return false;
-    if (options?.userAuthored === false && (this.pendingPermissions.length > 0 || this.pendingQuestion)) return false;
+    const engineMessage = options?.userAuthored === false;
+    if (engineMessage && this.hasPendingNativePrompt()) return false;
+    const text = textOf(content);
+    if (!text) return false;
     if (this.autoEndTimer) {
       clearTimeout(this.autoEndTimer);
       this.autoEndTimer = undefined;
     }
-    const text = textOf(content);
-    if (!text) return true;
+    const confirm = options?.onDelivery && this.trackDelivery(options.onDelivery);
     const permission = this.pendingPermissions.shift();
     if (permission) {
       // The next card waits for the reply: raised inside this send(), its park would be
       // overwritten by the caller's own "resumed" write that follows the send.
-      void this.replyPermission(permission.id, permission.props, permissionAnswer(text)).then(() => this.askNextPermission());
+      void this.replyPermission(permission.id, permission.props, permissionAnswer(text)).then((delivered) => {
+        confirm?.(delivered);
+        this.askNextPermission();
+      });
       return true;
     }
     if (this.pendingQuestion) {
       const pending = this.pendingQuestion;
       this.pendingQuestion = undefined;
-      void this.replyQuestion(pending, text);
+      void this.replyQuestion(pending, text).then(confirm);
       return true;
     }
     void this.ready
-      .then(() => this.prompt(text))
+      .then(() => {
+        // A native prompt can arrive while this message waits behind the opening turn.
+        // Leave it for a human who responds after seeing the card.
+        if (!this.serverOpen || (engineMessage && this.hasPendingNativePrompt())) {
+          confirm?.(false);
+          return;
+        }
+        return this.prompt(text, confirm);
+      })
       .catch((err: unknown) => {
+        confirm?.(false);
         if (!this.serverOpen) return;
         const message = err instanceof Error ? err.message : String(err);
         this.emit({ type: 'note', message: `opencode: prompt failed: ${message}` });
@@ -360,10 +381,32 @@ class OpencodeSession implements AgentSession {
     return true;
   }
 
+  private hasPendingNativePrompt(): boolean {
+    return this.pendingPermissions.length > 0 || this.pendingQuestion !== undefined;
+  }
+
+  private trackDelivery(onDelivery: (delivered: boolean) => void): (delivered: boolean) => void {
+    const confirm = (delivered: boolean) => {
+      if (!this.pendingDeliveries.delete(confirm)) return;
+      try {
+        onDelivery(delivered);
+      } catch {
+        // A receipt consumer cannot interrupt the turn or prevent shutdown.
+      }
+    };
+    this.pendingDeliveries.add(confirm);
+    return confirm;
+  }
+
+  private failPendingDeliveries(): void {
+    for (const confirm of this.pendingDeliveries) confirm(false);
+  }
+
   end(): void {
     this.stopped = true;
     if (!this.serverOpen) return;
     this.serverOpen = false;
+    this.failPendingDeliveries();
     this.finishTurn();
     this.drainSessionTree();
     this.sse.abort();
@@ -373,6 +416,7 @@ class OpencodeSession implements AgentSession {
   interrupt(): void {
     this.stopped = true;
     this.serverOpen = false;
+    this.failPendingDeliveries();
     this.finishTurn();
     this.drainSessionTree();
     this.sse.abort();
@@ -558,8 +602,16 @@ class OpencodeSession implements AgentSession {
     // A server that is gone will never send `session.idle`, so the turn ends
     // here rather than waiting for a signal that cannot arrive.
     const gone = () => {
-      this.finishTurn();
       resolveExit();
+      if (this.child !== child) return;
+      this.finishTurn();
+      // Once startup succeeded, there is no port retry. Abort outstanding
+      // requests even if their connections outlive the child.
+      if (this.baseUrl) {
+        this.serverOpen = false;
+        this.failPendingDeliveries();
+        this.sse.abort();
+      }
     };
     child.once('exit', gone);
     child.once('close', gone);
@@ -720,14 +772,14 @@ class OpencodeSession implements AgentSession {
     return reopened;
   }
 
-  private async bootstrap(): Promise<void> {
+  private async bootstrap(confirmOpening: (delivered: boolean) => void): Promise<void> {
     const resumeId = this.spec.resume ? this.spec.sessionId : undefined;
     // A 2.x server may restart a claimed session on its own (#2468), the reopened one included.
     await this.settlePriorSessions();
     await this.openSession(resumeId ? await this.reopenSession(resumeId) : await this.createSession());
     // A reopened session re-hears the current guidance too, as Codex does (#2257): global
     // instructions edited in Settings must reach a Continue.
-    await this.prompt(prependSystemPrompt(this.spec.systemPrompt, this.spec.userPrompt));
+    await this.prompt(prependSystemPrompt(this.spec.systemPrompt, this.spec.userPrompt), confirmOpening);
   }
 
   private async createSession(): Promise<Record<string, unknown>> {
@@ -779,8 +831,11 @@ class OpencodeSession implements AgentSession {
    * always used, with `armTurnGrace()` as the bounded way out when no such
    * signal is coming.
    */
-  private async prompt(text: string): Promise<void> {
-    if (!this.sessionId || !this.serverOpen) return;
+  private async prompt(text: string, confirm?: (delivered: boolean) => void): Promise<void> {
+    if (!this.sessionId || !this.serverOpen) {
+      confirm?.(false);
+      return;
+    }
     // A prompt posted while a turn is still in flight supersedes it — the
     // cockpit lets a user type into a running task (#986), so this is reachable.
     // Settle the old waiter here or its `await turnEnded` never resolves, and
@@ -812,14 +867,17 @@ class OpencodeSession implements AgentSession {
     try {
       if (this.apiVersion === 2) {
         await this.http('POST', `/api/session/${this.sessionId}/prompt`, { text });
+        confirm?.(true);
         // V2 admits input immediately. Only the agent loop's wait/idle, NOT
         // the prompt acknowledgement or a quiet five seconds, ends the turn.
         await this.http('POST', `/api/experimental/session/${this.sessionId}/wait`, undefined);
       } else {
         const res = await this.http('POST', `/session/${this.sessionId}/message`, body);
+        confirm?.(true);
         this.absorbUsage(res);
       }
     } catch (err) {
+      confirm?.(false);
       // A transport drop on a session the event bus still shows alive is no
       // evidence about the agent — swallow it and keep listening. Anything
       // else (an HTTP status, a dead server) is a real failure and is raised
@@ -1062,17 +1120,18 @@ class OpencodeSession implements AgentSession {
     id: string,
     props: Record<string, unknown>,
     answer: { reply: OpencodePermissionReply; message?: string },
-  ): Promise<void> {
+  ): Promise<boolean> {
     const { reply } = answer;
     try {
       await this.http('POST', `/permission/${encodeURIComponent(id)}/reply`, answer);
+      return true;
     } catch {
       // Servers before the permission rework only know the session-scoped route.
       const sid = stringField(props, 'sessionID') ?? this.sessionId;
-      if (!sid) return;
-      await this.http('POST', `/session/${encodeURIComponent(sid)}/permissions/${encodeURIComponent(id)}`, {
+      if (!sid) return false;
+      return this.http('POST', `/session/${encodeURIComponent(sid)}/permissions/${encodeURIComponent(id)}`, {
         response: reply,
-      }).catch(() => undefined);
+      }).then(() => true, () => false);
     }
   }
 
@@ -1110,14 +1169,16 @@ class OpencodeSession implements AgentSession {
     this.opts.onUiEvent?.({ type: 'ask.requested', requestId: `opencode-${id}`, questions });
   }
 
-  private async replyQuestion(pending: { id: string; questions: AskQuestion[] }, text: string): Promise<void> {
+  private async replyQuestion(pending: { id: string; questions: AskQuestion[] }, text: string): Promise<boolean> {
     const byId = userInputAnswers(pending.questions, text);
     const answers = pending.questions.map((q, i) => byId[q.id ?? String(i)]?.answers ?? []);
     try {
       await this.http('POST', `/question/${encodeURIComponent(pending.id)}/reply`, { answers });
+      return true;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.emit({ type: 'note', message: `opencode: question reply failed: ${message}` });
+      return false;
     }
   }
 

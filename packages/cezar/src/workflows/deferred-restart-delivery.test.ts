@@ -259,9 +259,16 @@ describe('deferred delivery and queued report recovery', { timeout: 45_000 }, ()
     expect(sessions(id), 'one new session receives the unaccepted suffix').toHaveLength(3);
   });
 
-  it('restores a queued human review instruction separately from the child report after restart', async () => {
+  it.each(['new', 'edited'] as const)('restores the %s queued human review instruction separately from the child report after restart', async (kind) => {
     const pr = (number: number) => `https://github.com/fixture/delivery/pull/${number}`;
     const humanInput = `/${humanSkill.name} QUEUED_HUMAN_INPUT ${pr(37)}`;
+    const originalSkill: Skill = {
+      ...humanSkill,
+      name: 'original-review-fixture',
+      body: 'ORIGINAL_SKILL_BODY',
+      path: '.ai/cezar/skills/original-review-fixture.md',
+    };
+    const originalInput = `/${originalSkill.name} ORIGINAL_QUEUED_INPUT ${pr(53)}`;
     const report = `SETTLED_CHILD_REPORT\n/${reportSkill.name} ${pr(98)}`;
     const { id } = manager.startRun(REVIEW_PR, { task: `Review ${pr(24)}`, runner: 'codex' });
     store.updateRun(id, { dispatch: { rootRunId: id } });
@@ -272,6 +279,12 @@ describe('deferred delivery and queued report recovery', { timeout: 45_000 }, ()
     expect(vi.mocked(checkoutPr).mock.calls.map(([input]) => input.pr.number)).toEqual([24]);
     const before = transcript(id);
 
+    const original = { id: 'existing-queued-review', text: originalInput, createdAt: new Date().toISOString() };
+    if (kind === 'edited') {
+      // A completed review can still have input in its saved queue stack.
+      store.updateRun(id, { queuedMessages: [original] });
+      vi.mocked(discoverSkills).mockResolvedValue([humanSkill, reportSkill, originalSkill]);
+    }
     const child = manager.startRun(work, {
       task: 'Run child fixture',
       runner: 'codex',
@@ -286,7 +299,14 @@ describe('deferred delivery and queued report recovery', { timeout: 45_000 }, ()
     childSession.settle();
     await inactive(child.id);
     await vi.waitFor(() => expect(store.getRun(id)?.status).toBe('queued'), wait);
-    expect(say(id, humanInput)).toBe('queued');
+    if (kind === 'edited') {
+      expect(manager.editQueuedMessage(id, original.id, { text: humanInput })).toEqual({
+        ...original,
+        text: humanInput,
+      });
+    } else {
+      expect(say(id, humanInput)).toBe('queued');
+    }
     expect(sessions(id)).toHaveLength(4);
 
     store.flush();
@@ -309,7 +329,7 @@ describe('deferred delivery and queued report recovery', { timeout: 45_000 }, ()
     }, wait);
     expect.soft(delivered().match(/SETTLED_CHILD_REPORT/g), 'child report deliveries').toEqual(['SETTLED_CHILD_REPORT']);
     expect.soft(delivered().match(/QUEUED_HUMAN_INPUT/g), 'human instruction deliveries').toEqual(['QUEUED_HUMAN_INPUT']);
-    expect.soft(transcript(id), 'only the original human instruction creates a transcript row').toEqual([...before, humanInput]);
+    expect.soft(transcript(id), 'only the current human instruction creates a transcript row').toEqual([...before, humanInput]);
     expect.soft(provisionSkills, 'human skill provisioned in the task worktree')
       .toHaveBeenCalledWith(recovered.spec.cwd, [humanSkill], expect.any(Array));
     expect.soft(vi.mocked(provisionSkills).mock.calls.flatMap(([, wanted]) => wanted)).not.toContainEqual(reportSkill);
@@ -318,6 +338,12 @@ describe('deferred delivery and queued report recovery', { timeout: 45_000 }, ()
     const checkouts = vi.mocked(checkoutPr).mock.calls.map(([input]) => input.pr.number);
     expect.soft(checkouts, 'human PR selected after recovery').toContain(37);
     expect.soft(checkouts, 'report URL never selected for checkout').not.toContain(98);
+    if (kind === 'edited') {
+      expect.soft(delivered()).not.toContain('ORIGINAL_QUEUED_INPUT');
+      expect.soft(delivered()).not.toContain(originalSkill.body);
+      expect.soft(vi.mocked(provisionSkills).mock.calls.flatMap(([, wanted]) => wanted)).not.toContainEqual(originalSkill);
+      expect.soft(checkouts, 'superseded PR never selected for checkout').not.toContain(53);
+    }
 
     recovered.settle();
     await inactive(id);

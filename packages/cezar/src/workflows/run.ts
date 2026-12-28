@@ -29,7 +29,7 @@ import {
 } from '../core/ask.ts';
 import { askSkippedMessage, asksNamedBy, QUESTION_ALREADY_CLOSED, hasCommitsSince, openAsksBlock, openTaskAsks } from '../runs/task-asks.ts';
 import { AUTO_END_DELAY_MS, type AgentSession } from '../core/claude-cli-runner.ts';
-import { interruptAfterGrace, MISSING_SESSION_NOTE, ResumeFallback, trackFallbackOutcome, type ResumeMessage } from './resume-fallback.ts';
+import { interruptAfterGrace, MISSING_SESSION_NOTE, ResumeFallback, sendWithDelivery, trackFallbackOutcome, type ResumeMessage } from './resume-fallback.ts';
 import {
   loadPrivateMcp,
   PRIVATE_MCP_FILE,
@@ -672,7 +672,13 @@ interface ActiveRun {
   continueOnDrop?: { opts: ContinueRunOptions; deferForCapacity: boolean; afterCancel?: true; deferredOpening?: true };
   /** Reports that may need a new session if this owner settles before delivery. */
   reportWakesOnDrop?: DispatchPendingReport[];
+  /** Admitted reports whose transport failed. Retry from durable state on the next session. */
+  reportRetryOnDrop?: DispatchPendingReport[];
   retryingReports?: boolean;
+  replayInFlight?: AgentSession;
+  replayWakesOnDrop?: true;
+  acceptLegacyReplay?: (accept: () => void) => void;
+  nativeAsk?: string;
   monitoringWakeTimer?: NodeJS.Timeout;
   monitoringWakeIntervalMinutes?: number;
   monitoringWakeups?: number;
@@ -1769,6 +1775,8 @@ export class RunManager {
   /** Messages that landed in the dequeue → session-open gap (#472), flushed as
    *  ordinary follow-up turns the moment the session opens. In-memory only. */
   private readonly deferredMessages = new Map<string, PastedContent[][]>();
+  /** A refused fallback suffix and later arrivals, held together across session owners. */
+  private readonly resumeReplay = new Map<string, (ResumeMessage | { input: PastedContent[] })[]>();
   /** Armed usage-limit resumes, keyed by run id (spec
    *  2026-08-03-auto-resume-after-usage-limit). The DEADLINE itself lives on the record
    *  (`autoResumeAt`) — this map holds only the process-local timer, so a restart rebuilds it
@@ -2042,6 +2050,7 @@ export class RunManager {
     this.pendingBranchNames.clear();
     this.pendingContinuations.clear();
     this.openingContinuations.clear();
+    this.resumeReplay.clear();
     this.startNowRequested.clear();
     this.memoryPausing.clear();
     this.lastNamerKey.clear();
@@ -3270,8 +3279,9 @@ export class RunManager {
     // After `scheduleAutoResumeIfLimited`: a run parked for its usage window keeps that schedule.
     const deliveryStoppedBy = stoppedBy ?? (this.autoResumeTimers.has(runId) ? 'the task is waiting for its usage limit to reset' : undefined);
     this.redeliverDeferred(runId, deliveryStoppedBy);
-    if (!deliveryStoppedBy && state?.reportWakesOnDrop?.some((report) =>
-      this.dispatchOf(runId)?.pendingReports?.some((entry) => sameReport(entry, report)))) {
+    const reportWakes = [...(state?.reportWakesOnDrop ?? []), ...(state?.reportRetryOnDrop ?? [])];
+    if (!deliveryStoppedBy && ((state?.replayWakesOnDrop && this.resumeReplay.has(runId)) || reportWakes.some((report) =>
+      this.dispatchOf(runId)?.pendingReports?.some((entry) => sameReport(entry, report))))) {
       this.reopenForReports(runId);
     }
   }
@@ -3551,21 +3561,49 @@ export class RunManager {
   }
 
   /** Keep the snapshot durable through spawn and provider startup. */
-  private openingReports(runId: string, replay: readonly ResumeMessage[]) {
+  private openingReports(runId: string, state: ActiveRun, guard: ResumeFallback | undefined, canAccept: () => boolean) {
+    const replay = this.resumeReplay.get(runId) ?? [];
     const pending = (this.dispatchOf(runId)?.pendingReports ?? [])
-      .filter((entry) => !replay.some(({ report }) => report && sameReport(entry, report)));
+      .filter((entry) => !replay.some((message) => 'report' in message && message.report && sameReport(entry, message.report)));
     const lines = pending.map((entry) => this.reportText(entry));
+    let legacy = false;
+    let turnSeen = false;
     let accepted = false;
-    return {
-      block: lines.length ? ['## Reports from your dispatched tasks', ...lines].join('\n') : undefined,
-      accept: () => {
-        if (accepted) return;
+    const replayAcknowledgements: (() => void)[] = [];
+    const accept = () => {
+      if (!accepted && canAccept()) {
         accepted = true;
         this.ackPendingReports(runId, pending);
+        for (const acknowledge of replayAcknowledgements.splice(0)) acknowledge();
+      }
+    };
+    return {
+      block: lines.length ? ['## Reports from your dispatched tasks', ...lines].join('\n') : undefined,
+      turn: () => {
+        turnSeen = true;
+        if (legacy && !guard) accept();
       },
-      replayAccepted: (report: DispatchPendingReport) => {
-        if (accepted) this.ackPendingReports(runId, [report]);
-        else pending.push(report);
+      attach: (session: AgentSession) => {
+        if (session.openingDelivery) {
+          void session.openingDelivery.then((delivered) => {
+            if (!delivered || state.session !== session) return;
+            if (guard) guard.acceptWhenProven(accept);
+            else accept();
+          }, () => undefined);
+        } else {
+          legacy = true;
+          if (guard) guard.acceptWhenProven(accept);
+          else if (turnSeen) accept();
+        }
+        state.acceptLegacyReplay = legacy && !guard ? (acknowledge) => {
+          if (accepted) acknowledge();
+          else replayAcknowledgements.push(acknowledge);
+        } : undefined;
+        if (session.open) void session.result.then(() => {
+          if (!canAccept() || state.session !== session) return;
+          if (guard) guard.complete();
+          else if (legacy) accept();
+        }, () => undefined);
       },
     };
   }
@@ -3600,18 +3638,70 @@ export class RunManager {
     return false;
   }
 
-  private replayResumeMessages(
-    runId: string, state: ActiveRun, replay: readonly ResumeMessage[], acceptReport: (report: DispatchPendingReport) => void,
-  ): void {
+  private restoreResumeMessages(runId: string, state: ActiveRun, replay: readonly ResumeMessage[], wakeOnDrop = true): void {
+    if (!replay.length) return;
+    const held = this.resumeReplay.get(runId) ?? [];
+    const deferred = this.deferredMessages.get(runId) ?? [];
+    this.resumeReplay.set(runId, [
+      ...replay,
+      ...held.filter((message) => 'input' in message || !replay.includes(message)),
+      ...deferred.map((input) => ({ input })),
+    ]);
+    this.setDeferred(runId, undefined);
+    if (wakeOnDrop) state.replayWakesOnDrop = true;
+  }
+
+  private replayResumeMessages(runId: string, state: ActiveRun): boolean {
+    const queue = this.resumeReplay.get(runId);
     const session = state.session;
-    for (const { content, options, report } of replay) {
-      if (state.cancelled || this.active.get(runId) !== state || this.disposed) break;
-      if (session?.open && session.sendMessage(content, options)) {
-        if (report) acceptReport(report);
-      } else if (report) {
-        (state.reportWakesOnDrop ??= []).push(report);
-      }
+    if (!queue || !session?.open || state.repoRootParked || state.closingOnDone ||
+      state.finishRequested || state.cancelled || this.disposed || this.active.get(runId) !== state) return false;
+    if (state.replayInFlight === session) return true;
+    let sent = false;
+    while (queue.length && session.open) {
+      const message = queue[0]!;
+      if (state.nativeAsk && ('input' in message || message.options?.userAuthored !== false)) break;
+      const accept = () => {
+        if ('report' in message && message.report && this.active.get(runId) === state && !state.cancelled) {
+          this.ackPendingReports(runId, [message.report]);
+        }
+      };
+      let synchronous = true;
+      let confirmed: boolean | undefined;
+      state.replayInFlight = session;
+      const settle = (delivered: boolean) => {
+        confirmed = delivered;
+        if (state.replayInFlight === session) state.replayInFlight = undefined;
+        if (!delivered) {
+          if (state.session === session && session.open && !state.nativeAsk) this.armIdleTimer(runId, state);
+          return;
+        }
+        if (this.resumeReplay.get(runId) !== queue || queue[0] !== message) return;
+        queue.shift();
+        if (!queue.length) this.resumeReplay.delete(runId);
+        if (!synchronous && state.session === session) {
+          if (queue.length) this.replayResumeMessages(runId, state);
+          else void this.flushDeferred(runId);
+        }
+      };
+      const admitted = 'input' in message
+        ? this.sendMessageNow(runId, message.input, { replyNoted: true }, settle)
+        : state.resumeFallback
+          ? state.resumeFallback.sendReplay(message, accept, settle)
+          : sendWithDelivery(session, message, (delivered) => {
+            if (delivered && message.report) {
+              if (state.acceptLegacyReplay) state.acceptLegacyReplay(accept);
+              else accept();
+            }
+            settle(delivered);
+          });
+      synchronous = false;
+      if (!admitted) state.replayInFlight = undefined;
+      if (!admitted || confirmed === false) break;
+      sent = true;
+      if (confirmed === undefined) break;
     }
+    return sent;
   }
 
   /** A child can wake a dormant parent, but must not compete with a queued job or a human stop. */
@@ -3638,7 +3728,10 @@ export class RunManager {
     const dispatch = this.dispatchOf(runId);
     const dispatched = Boolean(ctx.state.dispatchedThisTurn);
     ctx.state.dispatchedThisTurn = false;
-    if (!dispatch) return idle;
+    if (!dispatch) return {
+      ...idle,
+      rePrompted: !ctx.done && parseAskMarker(turnEndMarkerText(turnText)) === null && this.replayResumeMessages(runId, ctx.state),
+    };
     if (ctx.done) return { hasDispatch: true, dispatched: false, overBudget: false, rePrompted: false };
     const note = (message: string, tone?: 'danger') =>
       this.store.appendEvent(runId, { type: 'note', stepId: ctx.stepId, message, ...(tone ? { tone } : {}) });
@@ -3646,9 +3739,9 @@ export class RunManager {
     // Native replies can be asynchronous. Give the answering turn its boundary before sending
     // another prompt, which could otherwise supersede the turn on OpenCode.
     const safeToPrompt = !dispatched && !overBudget && parseAskMarker(turnEndMarkerText(turnText)) === null;
-    const rePrompted = safeToPrompt && (
-      this.retryHeldReports(runId, ctx.state) || this.deliverOwnInbox(runId, ctx.state, ctx.stepId, turnText)
-    );
+    const rePrompted = safeToPrompt && (this.resumeReplay.has(runId)
+      ? this.replayResumeMessages(runId, ctx.state)
+      : this.retryHeldReports(runId, ctx.state) || this.deliverOwnInbox(runId, ctx.state, ctx.stepId, turnText));
     // The filesystem channel's SIGNAL: this turn may have written into a sibling's or the root's
     // inbox. Wake every parked recipient now — the writer's turn end is the one moment cezar
     // knows something may have changed on disk without watching it.
@@ -5847,7 +5940,8 @@ export class RunManager {
    * through to `deferMessage`.
    */
   enqueueMessage(runId: string, content: PastedContent[]): QueuedMessage | null {
-    if (!this.isQueued(runId)) return null;
+    // The delivery ladder falls through to deferMessage when a replay already owns the order.
+    if (!this.isQueued(runId) || this.resumeReplay.has(runId)) return null;
     const run = this.store.getRun(runId);
     if (!run) return null;
     const message = this.toQueuedMessage(runId, content);
@@ -5879,7 +5973,18 @@ export class RunManager {
     };
     const next = [...stack];
     next[at] = replacement;
-    this.store.updateRun(runId, { queuedMessages: next });
+    const continuation = this.pendingContinuations.get(runId);
+    if (continuation?.reportWake) {
+      continuation.reportWake.priorQueuedIds = continuation.reportWake.priorQueuedIds.filter((id) => id !== msgId);
+    }
+    const dispatch = run?.dispatch;
+    const wake = dispatch?.reportWake;
+    this.store.updateRun(runId, {
+      queuedMessages: next,
+      ...(dispatch && wake ? {
+        dispatch: { ...dispatch, reportWake: { ...wake, priorQueuedIds: wake.priorQueuedIds.filter((id) => id !== msgId) } },
+      } : {}),
+    });
     // Images the edit dropped are now orphans.
     this.dropOrphanImages(runId, stack[at]!.images ?? [], next);
     return replacement;
@@ -5969,6 +6074,16 @@ export class RunManager {
     // alone would reopen exactly the drop this rung exists to close.
     const state = this.active.get(runId);
     const pending = this.deferredMessages.get(runId);
+    const replay = this.resumeReplay.get(runId);
+    const run = replay && !state ? this.store.getRun(runId) : undefined;
+    const idle = run !== undefined && isIdleParked(run);
+    if (replay && !state?.cancelled && !state?.finishRequested && !this.lifecycle.isBlocked(runId) &&
+      (state || this.starting.has(runId) || this.isQueued(runId) || idle)) {
+      replay.push({ input: content });
+      if (!options.replyNoted && (options.userReply || options.askRequestId)) this.noteAskReply(runId, messageText(content), options.askRequestId);
+      if (idle) this.reopenForReports(runId);
+      return true;
+    }
     const startingUp = (this.starting.has(runId) && !this.cancelledStarting.has(runId)) || (state !== undefined && !state.sessionEverOpened && !state.cancelled);
     // A session gap on a live owner — between workflow steps, or settling after the last turn
     // (landing, review gate: well over ten seconds on a busy Windows host) while the record still
@@ -5993,7 +6108,7 @@ export class RunManager {
   private async flushDeferred(runId: string): Promise<void> {
     const state = this.active.get(runId);
     const session = state?.session;
-    if (!state || !session?.open || state.flushingDeferred || !this.deferredMessages.has(runId)) return;
+    if (!state || !session?.open || state.flushingDeferred || this.resumeReplay.has(runId) || !this.deferredMessages.has(runId)) return;
     state.flushingDeferred = true;
     try {
       while (this.active.get(runId) === state && state.session === session && !state.cancelled && !this.disposed) {
@@ -6019,7 +6134,9 @@ export class RunManager {
    */
   sendMessage(runId: string, content: PastedContent[], options: SendMessageOptions = {}): boolean {
     // The caller's delivery ladder defers this behind the messages already accepted.
-    if (this.deferredMessages.has(runId) && this.active.get(runId)?.session?.open) return false;
+    const state = this.active.get(runId);
+    if (!state?.nativeAsk && !state?.graphAnswer &&
+      (this.resumeReplay.has(runId) || (state?.session?.open && this.deferredMessages.has(runId)))) return false;
     return this.sendMessageNow(runId, content, options);
   }
 
@@ -6076,6 +6193,12 @@ export class RunManager {
   ): boolean {
     if (this.lifecycle.isBlocked(runId)) return false;
     const state = this.active.get(runId);
+    const replay = this.resumeReplay.get(runId);
+    if (report && replay && !state?.cancelled) {
+      replay.push({ content: contentBlocksOf(content), options: { userAuthored: false }, report });
+      if (!state) this.reopenForReports(runId);
+      return true;
+    }
     // A graph gate/question parked with no session (1c) takes the user's reply as its answer.
     // Only a USER-authored message answers it: a child report or a wake nudge must not approve a gate.
     if (state && !state.cancelled && !state.session?.open && state.graphAnswer && userAuthored) {
@@ -6093,6 +6216,7 @@ export class RunManager {
     }
     const session = state?.session;
     if (!state || !session?.open || state.cancelled || state.closingOnDone || state.finishRequested) return false;
+    if (onDelivery && userAuthored && state.nativeAsk) return false;
     let prepared = preparedUserMessage;
     if (userAuthored && !prepared) {
       const imageLibraryWrites: Array<() => void> = [];
@@ -6130,7 +6254,8 @@ export class RunManager {
         // user-authored wake-up stays verbatim in the transcript.
         if (report) {
           session.sendMessage([{ type: 'text', text: REPO_ROOT_RESUMED_NOTE }], { userAuthored: false });
-          this.retryHeldReports(runId, state);
+          if (this.resumeReplay.has(runId)) this.replayResumeMessages(runId, state);
+          else this.retryHeldReports(runId, state);
           return;
         }
         this.deliverMessage(runId, [{ type: 'text', text: REPO_ROOT_RESUMED_NOTE }], false);
@@ -6216,13 +6341,28 @@ export class RunManager {
     const acceptReport = () => {
       if (report && !state.cancelled && this.active.get(runId) === state) this.ackPendingReports(runId, [report]);
     };
-    const delivered = report && state.resumeFallback
-      ? state.resumeFallback.sendReport(deliverable, report, acceptReport)
-      : session.sendMessage(deliverable, { userAuthored });
+    const retryReport = () => {
+      if (report && !state.cancelled && state.session === session && this.active.get(runId) === state) {
+        (state.reportRetryOnDrop ??= []).push(report);
+      }
+    };
+    const nativeAsk = state.nativeAsk;
+    const delivered = report
+      ? state.resumeFallback
+        ? state.resumeFallback.sendReport(deliverable, report, acceptReport, retryReport)
+        : sendWithDelivery(session, { content: deliverable, options: { userAuthored } }, (confirmed) => {
+          if (confirmed) acceptReport();
+          else retryReport();
+        })
+      : onDelivery
+        ? sendWithDelivery(session, { content: deliverable, options: { userAuthored } }, (confirmed) => {
+          if (confirmed) recordAcceptedInput();
+          onDelivery(confirmed);
+        })
+        : session.sendMessage(deliverable, { userAuthored });
     if (delivered) {
-      onDelivery?.(true);
-      recordAcceptedInput();
-      if (report && !state.resumeFallback) acceptReport();
+      if (!onDelivery) recordAcceptedInput();
+      if (userAuthored && state.nativeAsk === nativeAsk) state.nativeAsk = undefined;
       if (prepared?.skills?.missingShared.length) {
         this.store.appendEvent(runId, missingSharedSkillsEvent(state.currentStepId, prepared.skills.missingShared));
       }
@@ -7451,12 +7591,12 @@ export class RunManager {
     this.clearTestCommandRecord(runId);
     const planUsage = this.planUsageTracker(runId, continueProfile.planUsageAccount);
     const launch = (launchSessionId: string, resume: boolean, context: string | undefined, replay: readonly ResumeMessage[] = []): AgentSession => {
-      const reports = this.openingReports(runId, replay);
-      const acceptOpeningReports = () => {
-        if (!state.cancelled && !sessionError && this.active.get(runId) === state) reports.accept();
-      };
-      if (resume) resumeGuard.acceptWhenProven(acceptOpeningReports);
+      this.restoreResumeMessages(runId, state, replay, !reportWake);
+      const reports = this.openingReports(runId, state, resume ? resumeGuard : undefined,
+        () => !state.cancelled && !sessionError && this.active.get(runId) === state);
       state.reportWakesOnDrop = undefined;
+      state.reportRetryOnDrop = undefined;
+      state.nativeAsk = undefined;
       const openingBlocks = [reports.block, ...treeBlocks].filter(Boolean);
       const openingPrompt = openingBlocks.length ? `${openingBlocks.join('\n\n')}\n\n---\n\n${freshPrompt}` : freshPrompt;
       const heading = reportWake ? '## Dispatched task updates' : '## New user instruction';
@@ -7503,13 +7643,13 @@ export class RunManager {
           timeoutMs: 0,
         },
         (event) => {
-          if (!resume && event.type === 'turn-end') acceptOpeningReports();
+          if (event.type === 'turn-end') reports.turn();
           planUsage?.event(event);
           onEvent(event);
         },
         {
           onUiEvent: (event) => {
-            if (!resume && event.type === 'turn.started') acceptOpeningReports();
+            if (event.type === 'turn.started') reports.turn();
             planUsage?.ui(event);
             if (!resumeGuard.holdUi(event)) {
               this.handleRunnerUiEvent(runId, state, sink, event);
@@ -7521,11 +7661,6 @@ export class RunManager {
           canAskPermission: () => this.canAskPermission(state),
         },
       );
-      if (started.open) void started.result.then(() => {
-        if (state.cancelled || sessionError || this.active.get(runId) !== state) return;
-        if (resume) resumeGuard.complete();
-        else acceptOpeningReports();
-      }, () => undefined);
       state.resumeFallback = resume ? resumeGuard : undefined;
       state.session = resume ? resumeGuard.track(started) : started;
       state.closingOnDone = undefined;
@@ -7534,7 +7669,8 @@ export class RunManager {
       state.sessionBackend = continueBackend;
       state.interrupt = () => started.interrupt();
       if (started.pid !== undefined) registerRunProcess(runId, started.pid);
-      this.replayResumeMessages(runId, state, replay, reports.replayAccepted);
+      reports.attach(started);
+      this.replayResumeMessages(runId, state);
       void this.flushDeferred(runId);
       return started;
     };
@@ -10108,12 +10244,12 @@ export class RunManager {
     const planUsage = this.planUsageTracker(runId, stepProfile.planUsageAccount);
     const launch = (launchSessionId: string, resume: boolean, prompt: string, replay: readonly ResumeMessage[] = []): AgentSession => {
       // Snapshot after all startup awaits, including the ones between workflow steps.
-      const reports = this.openingReports(runId, replay);
-      const acceptOpeningReports = () => {
-        if (!state.cancelled && !sessionError && this.active.get(runId) === state) reports.accept();
-      };
-      if (resume) resumeGuard.acceptWhenProven(acceptOpeningReports);
+      this.restoreResumeMessages(runId, state, replay);
+      const reports = this.openingReports(runId, state, resume ? resumeGuard : undefined,
+        () => !state.cancelled && !sessionError && this.active.get(runId) === state);
       state.reportWakesOnDrop = undefined;
+      state.reportRetryOnDrop = undefined;
+      state.nativeAsk = undefined;
       const started = runner.startSession(
         {
           // Skill body, then the dispatch prompt (spec 2026-09-10-dispatch — how a task dispatches,
@@ -10170,7 +10306,7 @@ export class RunManager {
           timeoutMs: interactive ? 0 : undefined,
         },
         (event) => {
-          if (!resume && event.type === 'turn-end') acceptOpeningReports();
+          if (event.type === 'turn-end') reports.turn();
           planUsage?.event(event);
           onEvent(event);
         },
@@ -10181,7 +10317,7 @@ export class RunManager {
           // the user's answer rather than have the runner close it first (#917).
           autoEndAfterFirstTurn: false,
           onUiEvent: (event) => {
-            if (!resume && event.type === 'turn.started') acceptOpeningReports();
+            if (event.type === 'turn.started') reports.turn();
             planUsage?.ui(event);
             if (!resumeGuard.holdUi(event)) {
               this.handleRunnerUiEvent(runId, state, sink, event);
@@ -10193,13 +10329,9 @@ export class RunManager {
           canAskPermission: () => this.canAskPermission(state),
         },
       );
-      if (started.open) void started.result.then(() => {
-        if (state.cancelled || sessionError || this.active.get(runId) !== state) return;
-        if (resume) resumeGuard.complete();
-        else acceptOpeningReports();
-      }, () => undefined);
       attach(started, resume);
-      this.replayResumeMessages(runId, state, replay, reports.replayAccepted);
+      reports.attach(started);
+      this.replayResumeMessages(runId, state);
       void this.flushDeferred(runId);
       return started;
     };
@@ -10307,6 +10439,7 @@ export class RunManager {
     }
     sink.handle(event);
     if (event.type !== 'ask.requested' || state.cancelled) return;
+    state.nativeAsk = event.requestId;
     this.clearIdleTimer(state);
     this.leaveMonitoring(runId);
     this.clearMonitoringWakeTimer(state, runId);
@@ -11370,7 +11503,7 @@ export class RunManager {
     ask: AskRequest | null,
     dispatchTurn: DispatchTurnResult,
   ): boolean {
-    if (!state.autonomous) return false;
+    if (!state.autonomous || this.resumeReplay.has(runId)) return false;
     // Three dispatch exceptions (spec 2026-09-10-dispatch), each closing a hole the nudge would
     // otherwise punch through the feature's guarantees — and living HERE, in the one helper both
     // turn-end handlers call, so neither site can drift from the other:
@@ -11496,7 +11629,7 @@ export class RunManager {
     stepId: string,
     opts: { markerless: boolean; dispatchTurn: DispatchTurnResult },
   ): boolean {
-    if (!opts.markerless) return false;
+    if (!opts.markerless || this.resumeReplay.has(runId)) return false;
     if (opts.dispatchTurn.dispatched || opts.dispatchTurn.overBudget) return false;
     if (state.cancelled || !state.session?.open) return false;
     const attempts = state.compactionContinues ?? 0;

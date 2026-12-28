@@ -513,6 +513,19 @@ describe('dc1a91a6 a server with neither the 2.x probe nor the 1.x session route
   }, 30_000);
 });
 
+function record(): { events: AgentEvent[]; onEvent: (e: AgentEvent) => void } {
+  const events: AgentEvent[] = [];
+  return { events, onEvent: (e) => events.push(e) };
+}
+
+const types = (events: AgentEvent[]): string[] => events.map((e) => e.type);
+const notes = (events: AgentEvent[]): string[] =>
+  events.filter((e): e is Extract<AgentEvent, { type: 'note' }> => e.type === 'note').map((e) => e.message);
+const errors = (events: AgentEvent[]): string[] =>
+  events.filter((e): e is Extract<AgentEvent, { type: 'error' }> => e.type === 'error').map((e) => e.message);
+const textIndex = (events: AgentEvent[], needle: string): number =>
+  events.findIndex((e) => e.type === 'text' && e.text.includes(needle));
+
 /**
  * #897 — an OpenCode turn that runs longer than five minutes used to park the
  * run under "Needs you".
@@ -536,19 +549,6 @@ describe('#897 a turn that outlives its prompt POST', () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
-
-  function record(): { events: AgentEvent[]; onEvent: (e: AgentEvent) => void } {
-    const events: AgentEvent[] = [];
-    return { events, onEvent: (e) => events.push(e) };
-  }
-
-  const types = (events: AgentEvent[]): string[] => events.map((e) => e.type);
-  const notes = (events: AgentEvent[]): string[] =>
-    events.filter((e): e is Extract<AgentEvent, { type: 'note' }> => e.type === 'note').map((e) => e.message);
-  const errors = (events: AgentEvent[]): string[] =>
-    events.filter((e): e is Extract<AgentEvent, { type: 'error' }> => e.type === 'error').map((e) => e.message);
-  const textIndex = (events: AgentEvent[], needle: string): number =>
-    events.findIndex((e) => e.type === 'text' && e.text.includes(needle));
 
   /** Resolves once `count` `turn-end` events have been seen. */
   function afterTurnEnds(events: AgentEvent[], count: number, timeoutMs = 10_000): Promise<void> {
@@ -1219,6 +1219,145 @@ describe('engine messages during native OpenCode prompts', () => {
       await removeTempDir(dir);
     }
   }, 25_000);
+
+  it.each([
+    ['#question', 'Approach: Approach A', 'Approach: Approach B', 'POST /question/que_mock_1/reply'],
+    ['#permission /home/u/probe.txt', 'Always allow', 'Allow once', 'POST /permission/per_mock_1/reply'],
+  ])('does not send a queued engine message when %s arrives during ready', async (marker, reportText, answer, replyRoute) => {
+    const dir = mkdtempSync(join(tmpdir(), 'cezar-opencode-queued-input-'));
+    const requests = join(dir, 'requests.log');
+    const userPrompt = `${marker} #idle-while-asking`;
+    const receipts: boolean[] = [];
+    const asks: string[] = [];
+    const session = new OpencodeServerRunner({ bin: mockBin, timeoutMs: 10_000 }).startSession({
+      userPrompt, cwd: dir, env: { MOCK_REQUESTS_FILE: requests },
+    }, undefined, {
+      canAskPermission: () => true,
+      onUiEvent: (event) => {
+        if (event.type === 'ask.requested') asks.push(event.requestId);
+      },
+    });
+    try {
+      expect(session.sendMessage([{ type: 'text', text: reportText }], {
+        userAuthored: false, onDelivery: (delivered: boolean) => receipts.push(delivered),
+      })).toBe(true);
+      await expect.poll(() => asks, { timeout: 4_000 }).toHaveLength(1);
+      await expect.poll(() => receipts, { timeout: 4_000 }).toEqual([false]);
+      expect(session.sendMessage([{ type: 'text', text: reportText }], {
+        userAuthored: false, onDelivery: (delivered: boolean) => receipts.push(delivered),
+      })).toBe(false);
+      expect(session.sendMessage([{ type: 'text', text: answer }])).toBe(true);
+      await expect.poll(() => readFileSync(requests, 'utf8').split('\n'), { timeout: 4_000 }).toContain(replyRoute);
+      expect(readFileSync(requests, 'utf8').match(/^POST \/session\/ses_mock_1\/message$/gm)).toHaveLength(1);
+    } finally {
+      session.end();
+      await session.result;
+      await removeTempDir(dir);
+    }
+    expect(receipts).toEqual([false]);
+  }, 15_000);
+});
+
+describe('OpenCode HTTP delivery receipts', () => {
+  const bin = fileURLToPath(new URL('./__fixtures__/opencode/mock-opencode-serve.mjs', import.meta.url));
+
+  it('reports a failed opening POST and declines follow-up input that was queued behind it', async () => {
+    const { events, onEvent } = record();
+    const session = new OpencodeServerRunner({ bin, timeoutMs: 10_000 }).startSession(
+      { userPrompt: '#http-error', cwd: process.cwd() }, onEvent,
+    );
+    const receipts: boolean[] = [];
+    try {
+      expect(session.sendMessage([{ type: 'text', text: 'child report' }], {
+        userAuthored: false, onDelivery: (delivered: boolean) => receipts.push(delivered),
+      })).toBe(true);
+      await session.result;
+      expect(session.openingDelivery).toBeDefined();
+      expect(await session.openingDelivery).toBe(false);
+      expect(receipts).toEqual([false]);
+      expect(errors(events)).toEqual([expect.stringContaining('Provider rejected the configured model')]);
+    } finally {
+      if (session.open) session.interrupt();
+      await session.result;
+    }
+  }, 15_000);
+
+  it('declines a follow-up queued during ready if DONE closes the first turn', async () => {
+    const receipts: boolean[] = [];
+    const { events, onEvent } = record();
+    const session = new OpencodeServerRunner({ bin, timeoutMs: 10_000 }).startSession(
+      { userPrompt: '#cez-done', cwd: process.cwd() }, (event) => {
+        onEvent(event);
+        if (event.type === 'turn-end' && textIndex(events, 'CEZ:DONE') >= 0) session.end();
+      },
+    );
+    try {
+      expect(session.sendMessage([{ type: 'text', text: 'child report' }], {
+        userAuthored: false, onDelivery: (delivered: boolean) => receipts.push(delivered),
+      })).toBe(true);
+      await session.result;
+      expect(await session.openingDelivery).toBe(true);
+      expect(receipts).toEqual([false]);
+      expect(types(events).filter((type) => type === 'turn-end')).toHaveLength(1);
+    } finally {
+      if (session.open) session.interrupt();
+      await session.result;
+    }
+  }, 15_000);
+
+  it('confirms a follow-up only after its POST succeeds and reports a failed follow-up once', async () => {
+    const receipts: boolean[] = [];
+    const beforeResponse: boolean[][] = [];
+    const { events, onEvent } = record();
+    const session = new OpencodeServerRunner({ bin, timeoutMs: 10_000 }).startSession(
+      { userPrompt: 'first', cwd: process.cwd() }, (event) => {
+        onEvent(event);
+        if (event.type === 'text' && event.text === 'Waiting for the prompt response.') {
+          beforeResponse.push([...receipts]);
+        }
+      },
+    );
+    try {
+      const options = { userAuthored: false, onDelivery: (delivered: boolean) => receipts.push(delivered) };
+      await expect.poll(() => types(events).filter((type) => type === 'turn-end').length, { timeout: 4_000 }).toBe(1);
+      expect(session.sendMessage([{ type: 'text', text: 'second #delayed-post' }], options)).toBe(true);
+      expect(receipts).toEqual([]);
+      await expect.poll(() => types(events).filter((type) => type === 'turn-end').length, { timeout: 4_000 }).toBe(2);
+      expect(beforeResponse).toEqual([[]]);
+      await expect.poll(() => receipts, { timeout: 4_000 }).toEqual([true]);
+      expect(session.sendMessage([{ type: 'text', text: 'third #http-error' }], options)).toBe(true);
+      await expect.poll(() => receipts, { timeout: 4_000 }).toEqual([true, false]);
+      await expect.poll(() => notes(events), { timeout: 4_000 }).toEqual([expect.stringContaining('Provider rejected the configured model')]);
+    } finally {
+      session.end();
+      await session.result;
+    }
+    expect(receipts).toEqual([true, false]);
+  }, 15_000);
+
+  it('settles a held opening POST and a queued receipt on end without awaiting the response', async () => {
+    const receipts: boolean[] = [];
+    const { events, onEvent } = record();
+    const session = new OpencodeServerRunner({ bin, timeoutMs: 12_000 }).startSession(
+      { userPrompt: '#hold-post', cwd: process.cwd() }, onEvent,
+    );
+    try {
+      const options = { userAuthored: false, onDelivery: (delivered: boolean) => receipts.push(delivered) };
+      expect(session.sendMessage([{ type: 'text', text: 'child report' }], options)).toBe(true);
+      await expect.poll(() => textIndex(events, 'Waiting for the prompt response.'), { timeout: 4_000 }).toBeGreaterThan(-1);
+      expect(receipts).toEqual([]);
+      session.end();
+      expect(session.sendMessage([{ type: 'text', text: 'closed' }], options)).toBe(false);
+      const settled = session.result.then(() => true);
+      await expect.poll(() => types(events), { timeout: 4_000 }).toContain('done');
+      await settled;
+      expect(await session.openingDelivery).toBe(false);
+      expect(receipts).toEqual([false]);
+    } finally {
+      if (session.open) session.interrupt();
+      await session.result;
+    }
+  }, 15_000);
 });
 
 /** #1652: OpenCode's native `question` tool blocks the session until /question/:id/reply. */

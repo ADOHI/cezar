@@ -324,15 +324,20 @@ export interface SessionOptions {
 export interface AgentSession {
   /** Resolves when the backend process exits — the session is fully over. */
   result: Promise<AgentRunResult>;
+  /** On confirmation-capable sessions, resolves to whether the opening prompt POST succeeded.
+   *  Its presence also signals support for sendMessage's onDelivery callback. */
+  readonly openingDelivery?: Promise<boolean>;
   /** OS pid of the spawned backend process — the root of the run's process
    *  tree (agents spawn Bash children under it). Absent when the spawn
    *  failed before a pid existed. Feeds live resource telemetry (#348). */
   readonly pid?: number;
-  /** Deliver a message to the live session. Omitted options allow human answers.
+  /** Admit a message to the live session. Omitted options allow human answers.
    *  False if the session is closed or a native prompt is waiting for a human
    *  and the caller passes `{ userAuthored: false }`. In either case the message
-   *  is unaccepted and the caller can retry it when delivery is safe. */
-  sendMessage(content: ContentBlock[], options?: { userAuthored: boolean }): boolean;
+   *  is unaccepted and no callback runs. On confirmation-capable sessions, true
+   *  means queued, and onDelivery reports once whether the prompt or native
+   *  reply was confirmed. Failure or closure before confirmation reports false. */
+  sendMessage(content: ContentBlock[], options?: { userAuthored: boolean; onDelivery?: (delivered: boolean) => void }): boolean;
   /** Graceful close: end input, then a SIGTERM→SIGKILL watchdog. */
   end(): void;
   /** Hard stop (used by cancel). */

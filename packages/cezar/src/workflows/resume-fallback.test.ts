@@ -92,6 +92,53 @@ describe('ResumeFallback', () => {
     expect(accepted).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['receipt before proof', 'proof before receipt', 'failed receipt', 'missing resume'] as const)(
+    'requires delivery and resume proof for a confirmation-capable report (%s)',
+    (order) => {
+      const { fallback } = guard();
+      let receipt: ((delivered: boolean) => void) | undefined;
+      const session: AgentSession = {
+        ...fakeSession(),
+        openingDelivery: Promise.resolve(true),
+        sendMessage(_content, options) {
+          expect(options?.userAuthored).toBe(false);
+          receipt = options?.onDelivery;
+          return true;
+        },
+      };
+      const report = {
+        fromRunId: 'child', title: 'Child', at: new Date().toISOString(),
+        report: { status: 'done' as const, result: 'finished', evidence: [], side_effects: [], errors: [], suggestions: [] },
+      };
+      const accept = vi.fn();
+      const failed = vi.fn();
+      fallback.track(session);
+      expect(fallback.sendReport(text('report'), report, accept, failed)).toBe(true);
+      expect(receipt).toBeDefined();
+      expect(accept).not.toHaveBeenCalled();
+      fallback.holdUi(TURN_STARTED);
+      expect(accept).not.toHaveBeenCalled();
+      if (order === 'missing resume') {
+        fallback.hold(MISSING);
+        expect(fallback.takeFallback()).toEqual([{ content: text('report'), options: { userAuthored: false }, report }]);
+        receipt!(true);
+        expect(accept).not.toHaveBeenCalled();
+      } else if (order === 'failed receipt') {
+        fallback.complete();
+        receipt!(false);
+        expect(accept).not.toHaveBeenCalled();
+        expect(failed).toHaveBeenCalledOnce();
+      } else {
+        if (order === 'receipt before proof') receipt!(true);
+        else fallback.complete();
+        expect(accept).not.toHaveBeenCalled();
+        if (order === 'receipt before proof') fallback.complete();
+        else receipt!(true);
+        expect(accept).toHaveBeenCalledOnce();
+      }
+    },
+  );
+
   it('any other failure releases what was held, v2 first, and offers no fallback', () => {
     const { fallback, out } = guard();
     fallback.holdUi(TURN_STARTED);

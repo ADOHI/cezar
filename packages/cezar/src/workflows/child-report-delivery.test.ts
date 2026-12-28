@@ -20,6 +20,7 @@ const fixture = vi.hoisted(() => ({
     spec: AgentRunSpec;
     readonly open: boolean;
     sent: ContentBlock[][];
+    attempts: Delivery[];
     deliveries: Delivery[];
     nativeReplies: Delivery[];
     nativeRefusals: Delivery[];
@@ -35,6 +36,7 @@ const fixture = vi.hoisted(() => ({
   }[],
   beforeStart: undefined as ((spec: AgentRunSpec) => void) | undefined,
   promptOnStart: undefined as ((spec: AgentRunSpec) => NativePrompt | undefined) | undefined,
+  refuseOnStart: undefined as ((spec: AgentRunSpec, content: ContentBlock[]) => boolean) | undefined,
 }));
 
 vi.mock('../core/runner-factory.ts', () => ({
@@ -42,6 +44,7 @@ vi.mock('../core/runner-factory.ts', () => ({
     backend: 'codex' as const,
     startSession(spec: AgentRunSpec, emit: (event: AgentEvent) => void, options: SessionOptions) {
       fixture.beforeStart?.(spec);
+      const refuseOnStart = fixture.refuseOnStart;
       let open = true;
       let resolve!: (value: AgentRunResult) => void;
       let reject!: (error: Error) => void;
@@ -59,11 +62,12 @@ vi.mock('../core/runner-factory.ts', () => ({
         spec,
         get open() { return open; },
         sent: [] as ContentBlock[][],
+        attempts: [] as Delivery[],
         deliveries: [] as Delivery[],
         nativeReplies: [] as Delivery[],
         nativeRefusals: [] as Delivery[],
         get nativePrompt() { return nativePrompt; },
-        refuse: (_content: ContentBlock[]) => false,
+        refuse: (content: ContentBlock[]) => refuseOnStart?.(spec, content) ?? false,
         startTurn: () => options.onUiEvent?.({ type: 'turn.started', turnId: 'fixture-opening-turn' }),
         showActivity: () => {
           if (spec.sessionId) emit({ type: 'session', sessionId: spec.sessionId });
@@ -96,9 +100,11 @@ vi.mock('../core/runner-factory.ts', () => ({
         end,
         interrupt: settle,
         sendMessage(content: ContentBlock[], options?: { userAuthored: boolean }) {
-          if (!open || session.refuse(content)) return false;
+          if (!open) return false;
           const userAuthored = options?.userAuthored ?? true;
           const delivery = { text: followUps([content]).join('\n'), userAuthored };
+          session.attempts.push(delivery);
+          if (session.refuse(content)) return false;
           if (nativePrompt) {
             if (!userAuthored) {
               session.nativeRefusals.push(delivery);
@@ -176,6 +182,7 @@ describe('settled child reports across parent sessions', { timeout: 30_000 }, ()
     fixture.sessions.length = 0;
     fixture.beforeStart = undefined;
     fixture.promptOnStart = undefined;
+    fixture.refuseOnStart = undefined;
     releaseGap = undefined;
     root = realpathSync(mkdtempSync(join(tmpdir(), 'cez-child-report-')));
     const git = (...args: string[]) => {
@@ -194,6 +201,7 @@ describe('settled child reports across parent sessions', { timeout: 30_000 }, ()
   afterEach(async () => {
     fixture.beforeStart = undefined;
     fixture.promptOnStart = undefined;
+    fixture.refuseOnStart = undefined;
     releaseGap?.();
     try {
       if (manager) await stopRuns(manager, store);
@@ -232,7 +240,7 @@ describe('settled child reports across parent sessions', { timeout: 30_000 }, ()
     return id;
   }
 
-  async function child(parentId: string) {
+  async function child(parentId: string, result = reportResult) {
     const { id } = manager.startRun(work, {
       task: 'Run child fixture',
       runner: 'codex',
@@ -240,7 +248,7 @@ describe('settled child reports across parent sessions', { timeout: 30_000 }, ()
     });
     const session = await opened(id);
     expect(manager.recordReport(id, {
-      status: 'done', result: reportResult, evidence: [], side_effects: [], errors: [], suggestions: [],
+      status: 'done', result, evidence: [], side_effects: [], errors: [], suggestions: [],
     })).toBe(true);
     expect(pending(parentId)).toEqual([]);
     return { id, session };
@@ -571,6 +579,63 @@ describe('settled child reports across parent sessions', { timeout: 30_000 }, ()
     } else {
       await answerNativePrompt(id, childRun.id, fresh, state, [message]);
     }
+  });
+
+  it('retries the mixed replay suffix in order after a fresh session refuses a regular user input', async () => {
+    const id = await parent(work);
+    const first = sessions(id)[0]!;
+    const nextReport = 'SECOND_CHILD_REPORT_PAYLOAD_638';
+    const firstChild = await child(id);
+    first.settle();
+    await inactive(id);
+    const secondChild = await child(id, nextReport);
+
+    const openingMessage = 'Human instruction that starts the resume';
+    const head = 'First live input';
+    const refused = 'Middle live input';
+    const tail = 'Last live input';
+    const human = (text: string) => ({ text, userAuthored: true });
+    const synthetic = (text: string) => ({ text: expect.stringContaining(text), userAuthored: false });
+    const expectedPrefix = [human(head), synthetic(reportResult)];
+    const expectedSuffix = [human(refused), human(tail), synthetic(nextReport)];
+    const expectedTranscript = [openingMessage, head, refused, tail];
+
+    expect(manager.continueRun(id, { text: openingMessage })).toEqual({ ok: true });
+    const resumed = await opening(id, 2);
+    expect(resumed.spec.resume).toBe(true);
+    resumed.startTurn();
+    expect(manager.sendMessage(id, text(head))).toBe(true);
+    await settleChild(firstChild, id);
+    expect(manager.sendMessage(id, text(refused))).toBe(true);
+    expect(manager.sendMessage(id, text(tail))).toBe(true);
+    await settleChild(secondChild, id);
+    expect(resumed.deliveries).toEqual([...expectedPrefix, ...expectedSuffix]);
+    assertNoReportSideEffects(id, expectedTranscript);
+
+    fixture.refuseOnStart = (spec, content) =>
+      !spec.resume && spec.cwd === first.spec.cwd && followUps([content]).includes(refused);
+    resumed.failStartup(missingSession);
+    const fresh = await opening(id, 3);
+    fixture.refuseOnStart = undefined;
+    expect(fresh.spec.resume).toBe(false);
+    await vi.waitFor(() => expect(fresh.attempts).toContainEqual(human(refused)), wait);
+    expect.soft(fresh.attempts, 'the refusal stops all later sends').toEqual([...expectedPrefix, human(refused)]);
+    expect.soft(fresh.deliveries, 'only the prefix was accepted').toEqual(expectedPrefix);
+    fresh.startTurn();
+    fresh.showActivity();
+    fresh.settle();
+
+    const retry = await opened(id, 4);
+    await vi.waitFor(() => expect(retry.deliveries).toContainEqual(synthetic(nextReport)), wait);
+    expect.soft(retry.attempts, 'retry starts with the refused item and preserves source and order').toEqual(expectedSuffix);
+    expect.soft(retry.deliveries).toEqual(expectedSuffix);
+    assertNoReportSideEffects(id, expectedTranscript);
+    expect.soft([fresh.spec.userPrompt, retry.spec.userPrompt].join('\n')).not.toContain(nextReport);
+    retry.settle();
+    await inactive(id);
+    const later = await reopen(id, 'Later human follow-up');
+    expect(later.spec.userPrompt).not.toContain(nextReport);
+    expect(later.deliveries).toEqual([]);
   });
 
   it('prepares an actual user follow-up that selects the same skill and PR', async () => {

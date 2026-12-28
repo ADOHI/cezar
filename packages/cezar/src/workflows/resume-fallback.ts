@@ -14,8 +14,23 @@ const HELD_UI_EVENTS = new Set<UiEvent['type']>([
   'usage.updated',
 ]);
 
-type MessageOptions = { userAuthored: boolean };
+type MessageOptions = Pick<NonNullable<Parameters<AgentSession['sendMessage']>[1]>, 'userAuthored'>;
 export type ResumeMessage = { content: ContentBlock[]; options?: MessageOptions; report?: DispatchPendingReport };
+
+/** Legacy runners confirm on admission. OpenCode confirms when its POST succeeds. */
+export function sendWithDelivery(
+  session: AgentSession,
+  message: ResumeMessage,
+  settle: (delivered: boolean) => void,
+  send = session.sendMessage.bind(session),
+): boolean {
+  if (session.openingDelivery) {
+    return send(message.content, { userAuthored: true, ...message.options, onDelivery: settle });
+  }
+  const admitted = send(message.content, message.options);
+  if (admitted) settle(true);
+  return admitted;
+}
 
 /**
  * True only when the backend explicitly says the session being resumed is gone (#1193) — never
@@ -39,11 +54,12 @@ export class ResumeFallback {
   private pending: boolean;
   private missing = false;
   private failed = false;
+  private retired = false;
   private held: AgentEvent[] = [];
   private heldUi: UiEvent[] = [];
   private sent: ResumeMessage[] = [];
   private acknowledgements: (() => void)[] = [];
-  private send?: AgentSession['sendMessage'];
+  private transport?: { session: AgentSession; send: AgentSession['sendMessage'] };
 
   constructor(
     resuming: boolean,
@@ -98,25 +114,49 @@ export class ResumeFallback {
   /** Keep the provenance of follow-ups sent before the resume was proven. */
   track(session: AgentSession): AgentSession {
     const send = session.sendMessage.bind(session);
-    this.send = send;
+    this.transport = { session, send };
     session.sendMessage = (content, options) => {
-      const delivered = send(content, options);
-      if (delivered && this.pending) this.sent.push({ content, options });
-      return delivered;
+      const message = {
+        content,
+        options: options && { userAuthored: options.userAuthored },
+      };
+      let failed = false;
+      const confirmed = options?.onDelivery;
+      const admitted = send(content, options && confirmed ? {
+        ...options,
+        onDelivery: (delivered) => {
+          failed = !delivered;
+          const index = this.sent.indexOf(message);
+          if (failed && index >= 0) this.sent.splice(index, 1);
+          confirmed(delivered);
+        },
+      } : options);
+      if (admitted && !failed && this.pending) this.sent.push(message);
+      return admitted;
     };
     return session;
   }
 
   /** Retain durable report identity so a refused replay can be retried. */
-  sendReport(content: ContentBlock[], report: DispatchPendingReport, accept: () => void): boolean {
-    const options = { userAuthored: false };
-    if (!this.send?.(content, options)) return false;
-    if (this.pending) this.sent.push({ content, options, report });
-    this.acceptWhenProven(accept);
-    return true;
+  sendReport(content: ContentBlock[], report: DispatchPendingReport, accept: () => void, failed?: () => void): boolean {
+    return this.sendReplay({ content, options: { userAuthored: false }, report }, accept, (delivered) => {
+      if (!delivered) failed?.();
+    });
+  }
+
+  sendReplay(message: ResumeMessage, accept: () => void, settle: (delivered: boolean) => void): boolean {
+    if (!this.transport) return false;
+    const { session, send } = this.transport;
+    const admitted = sendWithDelivery(session, message, (delivered) => {
+      if (delivered && message.report) this.acceptWhenProven(accept);
+      settle(delivered);
+    }, send);
+    if (admitted && this.pending) this.sent.push(message);
+    return admitted;
   }
 
   acceptWhenProven(accept: () => void): void {
+    if (this.retired) return;
     if (this.pending) this.acknowledgements.push(accept);
     else accept();
   }
@@ -131,6 +171,7 @@ export class ResumeFallback {
     const thrown = failure instanceof Error ? failure.message : failure === undefined ? '' : String(failure);
     if (this.pending && thrown && isMissingSessionError(thrown, this.backend)) this.missing = true;
     this.acknowledgements = [];
+    this.retired = true;
     if (!this.missing) {
       this.release();
       return undefined;
