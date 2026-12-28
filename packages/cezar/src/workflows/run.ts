@@ -637,6 +637,8 @@ interface ActiveRun {
   skillMissingReported?: boolean;
   /** Live claude session of the currently running agent step, if any. */
   session?: AgentSession;
+  /** DONE requested shutdown, but the session result may still be pending. */
+  closingOnDone?: true;
   currentStepId?: string;
   /** Graph node parks with no agent session (spec 2026-09-30-workflow-node-editor, 1c):
    *  `deliverMessage` hands a user's reply to `graphAnswer`, `finish()` calls `graphFinish`,
@@ -5840,7 +5842,8 @@ export class RunManager {
    * without this rung the message would 409, a genuinely dropped message in the
    * feature built to stop dropping them. Flushed as an ordinary follow-up turn
    * the instant the session opens; a run that settles first resumes with it
-   * (`redeliverDeferred`).
+   * (`redeliverDeferred`). The same buffer covers a session closing after DONE
+   * and messages arriving while the next session drains that buffer.
    *
    * The buffer lives on the manager rather than the `ActiveRun` because the
    * `ActiveRun` does not exist yet for part of this window.
@@ -5852,19 +5855,22 @@ export class RunManager {
     // the state — seconds before the session opens — so checking `starting`
     // alone would reopen exactly the drop this rung exists to close.
     const state = this.active.get(runId);
+    const pending = this.deferredMessages.get(runId);
     const startingUp = (this.starting.has(runId) && !this.cancelledStarting.has(runId)) || (state !== undefined && !state.sessionEverOpened && !state.cancelled);
     // A session gap on a live owner — between workflow steps, or settling after the last turn
     // (landing, review gate: well over ten seconds on a busy Windows host) while the record still
     // says `running`. The next session's open flushes it; `dropActive` resumes with it otherwise
     // (telemetry 1408d7cb). A park (`waiting`: a CI or children wait, the review gate) is not a gap —
     // nothing opens a session there soon, so the message would sit unseen; it answers 409 as before.
-    // Unless the parked session itself has ended (`turnSettled`): the record still reads `waiting`
-    // through the settle tail, but `dropActive` resumes with the message (telemetry 2a1bd85a).
-    const sessionGap = state !== undefined && !state.cancelled && !state.session?.open
-      && (!this.waiting.has(runId) || state.turnSettled === true) && !this.lifecycle.isBlocked(runId);
+    // DONE can close a previously parked session. Its record can still read `waiting` through
+    // shutdown and settlement, but `dropActive` resumes it with the message (telemetry 2a1bd85a).
+    const sessionGap = state && !state.session?.open && (!this.waiting.has(runId) || state.turnSettled === true);
+    const liveBacklog = state?.session?.open && pending !== undefined;
+    const canDefer = state && !state.cancelled && !this.lifecycle.isBlocked(runId)
+      && (state.closingOnDone || sessionGap || liveBacklog);
     const switching = (state?.switchingAgent || this.cancelledStarting.has(runId)) && this.store.getRun(runId)?.status === 'queued';
-    if (!startingUp && !sessionGap && !switching) return false;
-    this.setDeferred(runId, [...(this.deferredMessages.get(runId) ?? []), content]);
+    if (!startingUp && !canDefer && !switching) return false;
+    this.setDeferred(runId, [...(pending ?? []), content]);
     // Accepted is the reply's moment; the later flush must not count it twice.
     if (!options.replyNoted && (options.userReply || options.askRequestId)) this.noteAskReply(runId, messageText(content), options.askRequestId);
     return true;
@@ -5872,14 +5878,16 @@ export class RunManager {
 
   /** Deliver anything `deferMessage` buffered, once the session is live. */
   private flushDeferred(runId: string): void {
-    const pending = this.deferredMessages.get(runId);
-    if (!pending?.length) return;
-    // Re-buffer whatever the session refused rather than dropping it. `sendMessage`
-    // answers false when the session is not open yet — and silently losing a message
-    // here would be precisely the failure `deferMessage` exists to prevent. Anything
-    // left over is retried by the next session that opens on this run.
-    const unsent = pending.filter((content) => !this.sendMessage(runId, content, { replyNoted: true }));
-    this.setDeferred(runId, unsent);
+    let sent = 0;
+    // Delivery emits synchronous store events. Keep new arrivals behind this queue and
+    // read them from the live buffer, so a snapshot can't overwrite them at the end.
+    // Stop at the first refusal to keep the remaining messages in order for the next session.
+    while (true) {
+      const content = this.deferredMessages.get(runId)?.[sent];
+      if (!content || !this.sendMessageNow(runId, content, { replyNoted: true })) break;
+      sent += 1;
+    }
+    if (sent) this.setDeferred(runId, this.deferredMessages.get(runId)?.slice(sent));
   }
 
   /**
@@ -5888,6 +5896,12 @@ export class RunManager {
    * then offers "Continue" instead.
    */
   sendMessage(runId: string, content: PastedContent[], options: SendMessageOptions = {}): boolean {
+    // The caller's delivery ladder defers this behind the messages already accepted.
+    if (this.deferredMessages.has(runId) && this.active.get(runId)?.session?.open) return false;
+    return this.sendMessageNow(runId, content, options);
+  }
+
+  private sendMessageNow(runId: string, content: PastedContent[], options: SendMessageOptions): boolean {
     const delivered = this.deliverMessage(runId, content, true, undefined, options.askRequestId) || this.reopenIdleParked(runId, content, options.askRequestId);
     if (delivered) {
       if (!options.replyNoted) this.noteAskReply(runId, messageText(content), options.askRequestId);
@@ -5944,7 +5958,7 @@ export class RunManager {
       answer(text);
       return true;
     }
-    if (!state?.session?.open || state.cancelled) return false;
+    if (!state?.session?.open || state.cancelled || state.closingOnDone) return false;
     // Acceptance and execution are separate when an in-place task has yielded the repository
     // lease. Persist the user's message at acceptance time so the thread acknowledges it at once,
     // even if another task holds the tree for minutes. The prepared payload travels through the
@@ -6979,12 +6993,7 @@ export class RunManager {
           if (this.store.getRun(runId)?.askParked) this.store.updateRun(runId, { askParked: undefined });
         }
         if (done) {
-          // Goal achieved (agent contract, #347) — same as in runAgentStep.
-          const close = () => {
-            this.store.appendEvent(runId, { type: 'lifecycle', message: 'goal achieved — session closed' });
-            appendHandoffHeartbeat(this.dataDir, runId, 'turn complete — goal achieved, session closed');
-            state.session?.end();
-          };
+          const close = () => this.closeGoalSession(runId, state);
           if (!this.landOnDone(runId, state, stepId, close)) close();
           return;
         }
@@ -7318,6 +7327,7 @@ export class RunManager {
         },
       );
       state.session = resume ? resumeGuard.track(started) : started;
+      state.closingOnDone = undefined;
       state.sessionEverOpened = true;
       // Set before the flush: `session.started` arrives later, and a buffered `/command` picks its variant by it.
       state.sessionBackend = continueBackend;
@@ -9684,13 +9694,7 @@ export class RunManager {
         turnHadToolCall = false;
         for (const note of askNotes) emit({ type: 'note', stepId: step.id, ...note });
         if (done) {
-          // Goal achieved (agent contract, #347): close the session instead
-          // of parking at `waiting` — the run completes and frees its slot.
-          const close = () => {
-            emit({ type: 'lifecycle', message: 'goal achieved — session closed' });
-            appendHandoffHeartbeat(this.dataDir, runId, 'turn complete — goal achieved, session closed');
-            state.session?.end();
-          };
+          const close = () => this.closeGoalSession(runId, state);
           if (!this.landOnDone(runId, state, step.id, close)) close();
           return;
         }
@@ -10045,6 +10049,7 @@ export class RunManager {
       }
       this.clearMonitoringWakeTimer(state, runId);
       state.session = undefined;
+      state.closingOnDone = undefined;
       state.currentStepId = undefined;
       state.interrupt = () => undefined;
     }
@@ -10631,6 +10636,15 @@ export class RunManager {
       this.store.updateRun(runId, { landing: { status: 'failed', at, stage: outcome.stage, error: this.store.redactRunText(runId, outcome.error) } });
     }
     return outcome;
+  }
+
+  /** Request close; the runner result still owns session.ended and settlement. */
+  private closeGoalSession(runId: string, state: ActiveRun): void {
+    if (state.cancelled || this.active.get(runId) !== state || state.closingOnDone || !state.session?.open) return;
+    state.closingOnDone = true;
+    this.store.appendEvent(runId, { type: 'lifecycle', message: 'goal achieved — closing session' });
+    appendHandoffHeartbeat(this.dataDir, runId, 'turn complete — goal achieved, closing session');
+    state.session.end();
   }
 
   /**
