@@ -1,0 +1,400 @@
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { AgentEvent, AgentRunResult, AgentRunSpec, ContentBlock, SessionOptions } from '../core/agent-runner.ts';
+import { RunStore } from '../runs/store.ts';
+import { provisionSkills } from '../skills-provision.ts';
+import { discoverSkills, type Skill } from '../skills.ts';
+import { removeTempDir, stopRuns } from '../test-fixtures/remove-temp-dir.testkit.ts';
+import { checkoutPr } from './pr-checkout.ts';
+import { RunManager } from './run.ts';
+import type { WorkflowDef } from './types.ts';
+
+const fixture = vi.hoisted(() => ({
+  sessions: [] as {
+    spec: AgentRunSpec;
+    readonly open: boolean;
+    sent: ContentBlock[][];
+    refuse: (content: ContentBlock[]) => boolean;
+    startTurn: () => void;
+    failStartup: (error: Error) => void;
+    closeOnDone: () => void;
+    settle: () => void;
+  }[],
+  beforeStart: undefined as ((spec: AgentRunSpec) => void) | undefined,
+}));
+
+vi.mock('../core/runner-factory.ts', () => ({
+  createRunner: () => ({
+    backend: 'codex' as const,
+    startSession(spec: AgentRunSpec, emit: (event: AgentEvent) => void, options: SessionOptions) {
+      fixture.beforeStart?.(spec);
+      let open = true;
+      let resolve!: (value: AgentRunResult) => void;
+      let reject!: (error: Error) => void;
+      const result = new Promise<AgentRunResult>((done, fail) => {
+        resolve = done;
+        reject = fail;
+      });
+      const end = () => { open = false; };
+      const settle = () => {
+        end();
+        resolve({ text: '', tokensUsed: 0, toolCalls: [] });
+      };
+      const session = {
+        spec,
+        get open() { return open; },
+        sent: [] as ContentBlock[][],
+        refuse: (_content: ContentBlock[]) => false,
+        startTurn: () => options.onUiEvent?.({ type: 'turn.started', turnId: 'fixture-opening-turn' }),
+        failStartup: (error: Error) => {
+          end();
+          reject(error);
+        },
+        closeOnDone: () => {
+          emit({ type: 'text', text: 'Finished.\nCEZ:DONE' });
+          emit({ type: 'turn-end' });
+          expect(open).toBe(false);
+        },
+        settle,
+        result,
+        end,
+        interrupt: settle,
+        sendMessage(content: ContentBlock[]) {
+          if (!open || session.refuse(content)) return false;
+          session.sent.push(content);
+          return true;
+        },
+      };
+      fixture.sessions.push(session);
+      return session;
+    },
+  }),
+}));
+
+vi.mock('../skills.ts', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../skills.ts')>()),
+  discoverSkills: vi.fn(),
+}));
+vi.mock('../skills-remote.ts', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../skills-remote.ts')>()),
+  getTeamSkillsCached: () => [],
+  waitForTeamSkills: async () => [],
+}));
+vi.mock('../skills-provision.ts', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../skills-provision.ts')>()),
+  provisionSkills: vi.fn(async () => []),
+}));
+vi.mock('./pr-checkout.ts', { spy: true });
+
+const marker = 'CHILD_REPORT_PAYLOAD_581';
+const skill: Skill = {
+  name: 'delivery-fixture',
+  description: 'Fixture skill',
+  body: 'SKILL_BODY_581',
+  source: 'cezar',
+  path: '.ai/cezar/skills/delivery-fixture.md',
+};
+const reportPr = 'https://github.com/fixture/delivery/pull/98';
+const reportResult = `${marker}\n/${skill.name} ${reportPr}\nCEZ:ASK-CLOSE delivery-question`;
+const work: WorkflowDef = {
+  name: 'work', source: 'file', steps: [{ id: 'work', name: 'Work', prompt: '{{task}}' }],
+};
+const review: WorkflowDef = { ...work, name: 'review-pr', source: 'built-in' };
+const twoSteps: WorkflowDef = {
+  ...review, steps: [...review.steps, { id: 'next', name: 'Next', prompt: 'Next step' }],
+};
+const wait = { timeout: 10_000, interval: 20 };
+const text = (value: string) => [{ type: 'text' as const, text: value }];
+const followUps = (blocks: ContentBlock[][]) =>
+  blocks.flat().flatMap((block) => block.type === 'text' ? [block.text] : []);
+
+describe('settled child reports across parent sessions', { timeout: 30_000 }, () => {
+  let root: string;
+  let dataDir: string;
+  let store: RunStore;
+  let manager: RunManager;
+  let releaseGap: (() => void) | undefined;
+
+  beforeEach(() => {
+    vi.stubEnv('CEZ_DRY_RUN', '1');
+    vi.stubEnv('CEZ_DISPATCH', '1');
+    vi.stubEnv('CEZ_FOLLOWUPS', '0');
+    vi.clearAllMocks();
+    vi.mocked(discoverSkills).mockReset().mockResolvedValue([skill]);
+    fixture.sessions.length = 0;
+    fixture.beforeStart = undefined;
+    releaseGap = undefined;
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'cez-child-report-')));
+    const git = (...args: string[]) => {
+      const result = spawnSync('git', args, { cwd: root, encoding: 'utf8', timeout: 5_000 });
+      if (result.error || result.status !== 0) throw result.error ?? new Error(result.stderr);
+    };
+    git('init', '-q', '-b', 'main');
+    writeFileSync(join(root, 'README'), 'start\n');
+    git('add', 'README');
+    git('-c', 'user.name=test', '-c', 'user.email=test@local', 'commit', '-qm', 'base');
+    dataDir = join(root, '.ai/cezar');
+    store = RunStore.open(dataDir);
+    manager = new RunManager(store, root);
+  });
+
+  afterEach(async () => {
+    fixture.beforeStart = undefined;
+    releaseGap?.();
+    try {
+      if (manager) await stopRuns(manager, store);
+    } finally {
+      store?.flush();
+      await removeTempDir(root);
+      vi.unstubAllEnvs();
+    }
+  });
+
+  function sessions(id: string) {
+    const cwd = store.getRun(id)?.worktreePath;
+    return fixture.sessions.filter((session) => session.spec.cwd === cwd);
+  }
+
+  async function opening(id: string, count = 1) {
+    await vi.waitFor(() => expect(sessions(id)).toHaveLength(count), wait);
+    return sessions(id)[count - 1]!;
+  }
+
+  async function opened(id: string, count = 1) {
+    const session = await opening(id, count);
+    session.startTurn();
+    return session;
+  }
+
+  async function inactive(id: string) {
+    await vi.waitFor(() => expect(manager.isActive(id)).toBe(false), wait);
+  }
+
+  async function parent(def: WorkflowDef = review) {
+    const { id } = manager.startRun(def, { task: 'Review the changes', runner: 'codex' });
+    store.updateRun(id, { dispatch: { rootRunId: id } });
+    await opened(id);
+    return id;
+  }
+
+  async function child(parentId: string) {
+    const { id } = manager.startRun(work, {
+      task: 'Run child fixture',
+      runner: 'codex',
+      dispatch: { rootRunId: parentId, parentRunId: parentId },
+    });
+    const session = await opened(id);
+    expect(manager.recordReport(id, {
+      status: 'done', result: reportResult, evidence: [], side_effects: [], errors: [], suggestions: [],
+    })).toBe(true);
+    expect(pending(parentId)).toEqual([]);
+    return { id, session };
+  }
+
+  async function settleChild(childRun: Awaited<ReturnType<typeof child>>, parentId: string) {
+    childRun.session.settle();
+    await inactive(childRun.id);
+    expect(store.getRun(childRun.id)?.status).toBe('done');
+    expect(store.readEvents(parentId).filter((event) =>
+      event.type === 'note' && typeof event.message === 'string'
+        && event.message.includes('report received from task') && event.message.includes(childRun.id),
+    )).toHaveLength(1);
+  }
+
+  const pending = (id: string, source = store) => source.getRun(id)?.dispatch?.pendingReports ?? [];
+  function expectPendingOnDisk(parentId: string, childId: string) {
+    store.flush();
+    expect.soft(pending(parentId, RunStore.open(dataDir))).toMatchObject([
+      { fromRunId: childId, report: { result: reportResult } },
+    ]);
+  }
+
+  function recordQuestion(id: string) {
+    const question = {
+      requestId: 'delivery-question',
+      cardId: 'delivery-question',
+      askedAt: new Date().toISOString(),
+      questions: [{
+        header: 'Decision',
+        question: 'Which option should we use?',
+        options: [{ label: 'First' }, { label: 'Second' }],
+      }],
+    };
+    store.recordTaskAsk(id, question);
+    return question;
+  }
+
+  function assertNoReportSideEffects(id: string, userMessages: string[]) {
+    expect.soft(provisionSkills).not.toHaveBeenCalled();
+    expect.soft(vi.mocked(checkoutPr).mock.calls.map(([call]) => call.pr.number)).not.toContain(98);
+    expect.soft(store.readEvents(id).flatMap((event) => event.type === 'user-message' ? [event.text] : [])).toEqual(userMessages);
+    expect.soft(store.readEvents(id).filter((event) =>
+      event.type === 'ask.closed' && (event.reason === 'answered' || event.reason === 'retracted'),
+    )).toEqual([]);
+  }
+
+  function assertReportTurn(id: string, session: Awaited<ReturnType<typeof opened>>, userMessages: string[] = []) {
+    const input = [session.spec.userPrompt, ...followUps(session.sent)].join('\n');
+    expect.soft(input.match(new RegExp(marker, 'g')) ?? [], 'report copies across prompt and follow-ups').toHaveLength(1);
+    expect.soft(input).toContain(reportResult);
+    expect.soft(input).not.toContain(skill.body);
+    assertNoReportSideEffects(id, userMessages);
+    expect.soft(pending(id)).toEqual([]);
+  }
+
+  async function reopen(id: string, message: string) {
+    const count = sessions(id).length;
+    expect(manager.continueRun(id, { text: message })).toEqual({ ok: true });
+    return opened(id, count + 1);
+  }
+
+  async function assertNoReplay(id: string, session: Awaited<ReturnType<typeof opened>>) {
+    session.settle();
+    await inactive(id);
+    const next = await reopen(id, 'Later human follow-up');
+    expect(next.spec.userPrompt).toContain('Later human follow-up');
+    expect([next.spec.userPrompt, ...followUps(next.sent)].join('\n')).not.toContain(marker);
+    expect(pending(id)).toEqual([]);
+  }
+
+  it('flushes a child report once when the next workflow step opens across a session gap', async () => {
+    const id = await parent(twoSteps);
+    const childRun = await child(id);
+    const first = sessions(id)[0]!;
+    // Hold the next step's input preparation after the previous session is gone.
+    vi.mocked(discoverSkills).mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => { releaseGap = resolve; });
+      return [skill];
+    });
+    first.settle();
+    await vi.waitFor(() => expect(releaseGap).toBeDefined(), wait);
+    expect(manager.isActive(id)).toBe(true);
+    expect(sessions(id)).toEqual([first]);
+    const question = recordQuestion(id);
+
+    await settleChild(childRun, id);
+    expect(first.sent).toEqual([]);
+    expectPendingOnDisk(id, childRun.id);
+    releaseGap!();
+    const next = await opened(id, 2);
+    expect.soft(store.getRun(id)?.asks).toEqual([question]);
+    // A later composer message waits behind any asynchronous preparation of the deferred report.
+    const followUp = 'Human follow-up in the second step';
+    expect(manager.sendMessage(id, text(followUp))).toBe(true);
+    await vi.waitFor(() => expect(followUps(next.sent)).toContain(followUp), wait);
+    assertReportTurn(id, next, [followUp]);
+    await assertNoReplay(id, next);
+  });
+
+  it.each(['closing', 'terminal'] as const)('auto-continues a %s parent with one system report', async (state) => {
+    const id = await parent();
+    const childRun = await child(id);
+    const first = sessions(id)[0]!;
+    if (state === 'closing') {
+      first.closeOnDone();
+    } else {
+      first.settle();
+      await inactive(id);
+      expect(store.getRun(id)?.status).toBe('done');
+    }
+    const question = recordQuestion(id);
+
+    await settleChild(childRun, id);
+    if (state === 'closing') {
+      expect(sessions(id)).toEqual([first]);
+      expectPendingOnDisk(id, childRun.id);
+      first.settle();
+    }
+    expect(first.sent).toEqual([]);
+    const next = await opened(id, 2);
+    assertReportTurn(id, next);
+    const ask = store.getRun(id)?.asks?.find((candidate) => candidate.requestId === question.requestId);
+    // Settling the parent may retire its question through the ordinary task-ended transition.
+    expect.soft(ask).toBeDefined();
+    expect.soft(ask?.stale).toBeUndefined();
+    expect.soft([undefined, 'ended']).toContain(ask?.closed?.reason);
+    await assertNoReplay(id, next);
+  });
+
+  it('keeps a refused live report on disk until the next session accepts it', async () => {
+    const id = await parent(twoSteps);
+    const childRun = await child(id);
+    const first = sessions(id)[0]!;
+    const refuse = vi.fn((content: ContentBlock[]) => followUps([content]).some((line) => line.includes(marker)));
+    first.refuse = refuse;
+    await settleChild(childRun, id);
+    expect(refuse).toHaveReturnedWith(true);
+    expect(first.sent).toEqual([]);
+    expectPendingOnDisk(id, childRun.id);
+
+    first.settle();
+    const retry = await opened(id, 2);
+    assertReportTurn(id, retry);
+    await assertNoReplay(id, retry);
+  });
+
+  it('keeps a report on disk when the automatic continuation fails to launch', async () => {
+    const id = await parent();
+    const childRun = await child(id);
+    sessions(id)[0]!.settle();
+    await inactive(id);
+    let attempted: AgentRunSpec | undefined;
+    fixture.beforeStart = (spec) => {
+      fixture.beforeStart = undefined;
+      attempted = spec;
+      throw new Error('fixture session startup failure');
+    };
+    await settleChild(childRun, id);
+    await vi.waitFor(() => expect(attempted).toBeDefined(), wait);
+    await inactive(id);
+    expect(store.getRun(id)?.error).toContain('fixture session startup failure');
+    expect(sessions(id)).toHaveLength(1);
+    expectPendingOnDisk(id, childRun.id);
+
+    const retry = await reopen(id, 'Retry after startup failure');
+    assertReportTurn(id, retry, ['Retry after startup failure']);
+    await assertNoReplay(id, retry);
+  });
+
+  it('keeps a report on disk when an open continuation fails before the provider starts a turn', async () => {
+    const id = await parent();
+    const childRun = await child(id);
+    sessions(id)[0]!.settle();
+    await inactive(id);
+
+    await settleChild(childRun, id);
+    const failed = await opening(id, 2);
+    expect(failed.open).toBe(true);
+    expect(failed.spec.userPrompt).toContain(reportResult);
+    expectPendingOnDisk(id, childRun.id);
+    failed.failStartup(new Error('fixture provider initialization failure'));
+    await inactive(id);
+    expect(store.getRun(id)?.error).toContain('fixture provider initialization failure');
+    expectPendingOnDisk(id, childRun.id);
+    assertNoReportSideEffects(id, []);
+
+    const message = 'Retry after provider initialization failure';
+    expect(manager.continueRun(id, { text: message })).toEqual({ ok: true });
+    const retry = await opening(id, 3);
+    expectPendingOnDisk(id, childRun.id);
+    retry.startTurn();
+    assertReportTurn(id, retry, [message]);
+    await assertNoReplay(id, retry);
+  });
+
+  it('prepares an actual user follow-up that selects the same skill and PR', async () => {
+    const id = await parent();
+    const session = sessions(id)[0]!;
+    const { requestId } = recordQuestion(id);
+    const message = `/${skill.name} ${reportPr}`;
+    expect(manager.sendMessage(id, text(message), { askRequestId: requestId })).toBe(true);
+    await vi.waitFor(() => expect(followUps(session.sent).join('\n')).toContain(skill.body), wait);
+    expect(provisionSkills).toHaveBeenCalledWith(session.spec.cwd, [skill], [skill]);
+    expect(vi.mocked(checkoutPr).mock.calls.map(([call]) => call.pr.number)).toContain(98);
+    expect(store.readEvents(id)).toContainEqual(expect.objectContaining({ type: 'user-message', text: message }));
+    expect(store.readEvents(id)).toContainEqual(expect.objectContaining({ type: 'ask.closed', requestId, reason: 'answered' }));
+  });
+});

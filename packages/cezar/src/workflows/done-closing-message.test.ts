@@ -13,12 +13,14 @@ const fixture = vi.hoisted(() => ({
   sessions: [] as Array<{
     spec: AgentRunSpec;
     sent: ContentBlock[][];
+    attempts: ContentBlock[][];
     emit: (event: AgentEvent) => void;
     done: () => void;
     end: () => void;
     settle: () => void;
   }>,
   onStart: undefined as (() => void) | undefined,
+  refuse: undefined as ((content: ContentBlock[]) => boolean) | undefined,
 }));
 
 vi.mock('../core/runner-factory.ts', () => ({
@@ -30,6 +32,7 @@ vi.mock('../core/runner-factory.ts', () => ({
       let resolve!: (value: AgentRunResult) => void;
       const result = new Promise<AgentRunResult>((done) => { resolve = done; });
       const sent: ContentBlock[][] = [];
+      const attempts: ContentBlock[][] = [];
       // Like the Codex runner, end() immediately stops accepting input. The
       // session result settles separately, when the test releases process exit.
       const end = vi.fn(() => { open = false; });
@@ -42,7 +45,7 @@ vi.mock('../core/runner-factory.ts', () => ({
         options.onUiEvent?.({ type: 'turn.completed', turnId: 'done-turn', stopReason: 'end_turn' });
         emit({ type: 'turn-end' });
       };
-      fixture.sessions.push({ spec, sent, emit, done, end, settle });
+      fixture.sessions.push({ spec, sent, attempts, emit, done, end, settle });
       return {
         get open() { return open; },
         result,
@@ -50,6 +53,8 @@ vi.mock('../core/runner-factory.ts', () => ({
         interrupt: settle,
         sendMessage(content: ContentBlock[]) {
           if (!open) return false;
+          attempts.push(content);
+          if (fixture.refuse?.(content)) return false;
           sent.push(content);
           return true;
         },
@@ -70,6 +75,7 @@ describe('messages sent while a DONE session closes', { timeout: 30_000 }, () =>
     vi.stubEnv('CEZ_FOLLOWUPS', '0');
     fixture.sessions.length = 0;
     fixture.onStart = undefined;
+    fixture.refuse = undefined;
     root = realpathSync(mkdtempSync(join(tmpdir(), 'cez-done-closing-')));
     const git = (...args: string[]) => execFileSync('git', args, { cwd: root, timeout: 5_000 });
     git('init', '-q', '-b', 'main');
@@ -153,8 +159,8 @@ describe('messages sent while a DONE session closes', { timeout: 30_000 }, () =>
     const receipts: string[] = [];
     store.on('event', ({ event }: { event: RunEvent }) => {
       if (event.type === 'session.ended' && event.stepId === stepId) receipts.push(say(id, message(3)));
-      // The transcript event fires synchronously before the runner receives
-      // message 4. A new message here belongs behind the rest of the queue.
+      // A message arriving synchronously while message 4 drains belongs
+      // behind the rest of the queue.
       if (event.type === 'user-message' && event.text === message(4)) receipts.push(say(id, message(6)));
     });
     fixture.onStart = () => {
@@ -188,5 +194,68 @@ describe('messages sent while a DONE session closes', { timeout: 30_000 }, () =>
     next.settle();
     await vi.waitFor(() => expect(manager.isActive(id)).toBe(false), wait);
     expect(fixture.sessions).toHaveLength(sessionCount + 1);
+  });
+
+  it.each(['initial', 'continuation'] as const)('%s opens with the earlier say when Continue is accepted on drop', async (path) => {
+    const { id, session, sessionCount } = await closingRun(path, true);
+    expect(say(id, 'fifo-earlier')).toBe('deferred');
+    const continued = vi.fn();
+    store.on('event', () => {
+      if (continued.mock.calls.length || !['done', 'review'].includes(store.getRun(id)?.status ?? '')) return;
+      continued();
+      expect(manager.continueRun(id, { text: 'fifo-later', model: 'gpt-5.4' })).toEqual({ ok: true });
+    });
+
+    session.settle();
+    await vi.waitFor(() => expect(fixture.sessions).toHaveLength(sessionCount + 1), wait);
+    const next = fixture.sessions.at(-1)!;
+    expect(continued).toHaveBeenCalledOnce();
+    expect(next.spec.model).toBe('gpt-5.4');
+    expect(next.spec.userPrompt.match(/fifo-\w+/g)).toEqual(['fifo-earlier']);
+    expect(JSON.stringify(next.sent).match(/fifo-\w+/g)).toEqual(['fifo-later']);
+    next.settle();
+    await vi.waitFor(() => expect(manager.isActive(id)).toBe(false), wait);
+    expect(fixture.sessions).toHaveLength(sessionCount + 1);
+  });
+
+  it.each(['initial', 'continuation'] as const)('%s retries only the suffix after the first refusal', async (path) => {
+    const { id, session, sessionCount } = await closingRun(path);
+    const texts = (blocks: ContentBlock[][]): string[] => JSON.stringify(blocks).match(/fifo-\w+/g) ?? [];
+    expect(say(id, 'fifo-opening')).toBe('deferred');
+    const arriving: string[] = [];
+    fixture.onStart = () => {
+      fixture.onStart = undefined;
+      for (const text of ['fifo-accepted', 'fifo-refused', 'fifo-tail']) arriving.push(say(id, text));
+    };
+    const onRefusal = vi.fn();
+    fixture.refuse = (blocks) => {
+      if (!texts([blocks]).includes('fifo-refused')) return false;
+      onRefusal(say(id, 'fifo-during'));
+      return true;
+    };
+    session.settle();
+    await vi.waitFor(() => expect(fixture.sessions).toHaveLength(sessionCount + 1), wait);
+    const next = fixture.sessions.at(-1)!;
+    expect(arriving).toEqual(['deferred', 'deferred', 'deferred']);
+    expect(onRefusal.mock.calls).toEqual([['deferred']]);
+    expect(next.spec.userPrompt.match(/fifo-\w+/g)).toEqual(['fifo-opening']);
+    expect(texts(next.attempts)).toEqual(['fifo-accepted', 'fifo-refused']);
+    expect(texts(next.sent)).toEqual(['fifo-accepted']);
+    expect(say(id, 'fifo-after')).toBe('deferred');
+
+    fixture.refuse = undefined;
+    next.settle();
+    await vi.waitFor(() => expect(fixture.sessions).toHaveLength(sessionCount + 2), wait);
+    const retry = fixture.sessions.at(-1)!;
+    expect(retry.spec.userPrompt.match(/fifo-\w+/g)).toEqual(['fifo-refused', 'fifo-tail', 'fifo-during', 'fifo-after']);
+    expect(retry.sent).toEqual([]);
+    const transcript = store.readEvents(id).flatMap((event) =>
+      event.type === 'user-message' && typeof event.text === 'string' ? event.text.match(/fifo-\w+/g) ?? [] : []);
+    expect(transcript).toEqual(
+      ['fifo-opening', 'fifo-accepted', 'fifo-refused', 'fifo-tail', 'fifo-during', 'fifo-after'],
+    );
+    retry.settle();
+    await vi.waitFor(() => expect(manager.isActive(id)).toBe(false), wait);
+    expect(fixture.sessions).toHaveLength(sessionCount + 2);
   });
 });
