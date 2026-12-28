@@ -638,6 +638,77 @@ describe('settled child reports across parent sessions', { timeout: 30_000 }, ()
     expect(later.deliveries).toEqual([]);
   });
 
+  it('keeps a Continue during fallback shutdown behind the refused replay suffix', async () => {
+    const id = await parent(work);
+    const first = sessions(id)[0]!;
+    const prefixChild = await child(id);
+    first.settle();
+    await inactive(id);
+    const pendingReport = 'RECOVERY_PENDING_REPORT';
+    const pendingChild = await child(id, pendingReport);
+
+    const openingMessage = 'Human instruction that starts the resume';
+    const prefix = 'RECOVERY_ACCEPTED_PREFIX';
+    const refused = 'RECOVERY_INPUT_A';
+    const continuation = 'RECOVERY_CONTINUE_B';
+    const model = 'fixture-continue-model';
+    const human = (text: string) => ({ text, userAuthored: true });
+    const synthetic = (text: string) => ({ text: expect.stringContaining(text), userAuthored: false });
+    const expectedPrefix = [human(prefix), synthetic(reportResult)];
+    const transcript = [openingMessage, prefix, refused, continuation];
+    const payloads = new RegExp([prefix, marker, refused, pendingReport, continuation].join('|'), 'g');
+
+    expect(manager.continueRun(id, { text: openingMessage })).toEqual({ ok: true });
+    const resumed = await opening(id, 2);
+    expect(resumed.spec.resume).toBe(true);
+    resumed.startTurn();
+    expect(manager.sendMessage(id, text(prefix))).toBe(true);
+    await settleChild(prefixChild, id);
+    expect(manager.sendMessage(id, text(refused))).toBe(true);
+    await settleChild(pendingChild, id);
+    expect(resumed.deliveries).toEqual([...expectedPrefix, human(refused), synthetic(pendingReport)]);
+
+    fixture.refuseOnStart = (spec, content) =>
+      !spec.resume && spec.cwd === first.spec.cwd && followUps([content]).includes(refused);
+    resumed.failStartup(missingSession);
+    const fresh = await opened(id, 3);
+    fixture.refuseOnStart = undefined;
+    expect(fresh.spec.resume).toBe(false);
+    expect(fresh.attempts).toEqual([...expectedPrefix, human(refused)]);
+    expect(fresh.deliveries).toEqual(expectedPrefix);
+    expect(fresh.spec.userPrompt.match(payloads) ?? []).toEqual([]);
+    store.flush();
+    expect(pending(id, RunStore.open(dataDir))).toMatchObject([
+      { fromRunId: pendingChild.id, report: { result: pendingReport } },
+    ]);
+
+    // Close the fallback's first turn while its result is still unsettled.
+    fresh.closeOnDone();
+    expect(manager.isActive(id)).toBe(true);
+    expect(manager.continueRun(id, { text: continuation, model })).toEqual({ ok: true });
+    expect(sessions(id)).toHaveLength(3);
+    fresh.settle();
+
+    const recovery = await opened(id, 4);
+    await vi.waitFor(() => expect(recovery.deliveries).toContainEqual(synthetic(pendingReport)), wait);
+    expect.soft(recovery.spec.model).toBe(model);
+    const inputs = [human(recovery.spec.userPrompt), ...recovery.deliveries];
+    expect.soft(inputs.flatMap(({ text, userAuthored }) =>
+      (text.match(payloads) ?? []).map((payload) => ({ text: payload, userAuthored })),
+    ), 'opening prompt followed by live deliveries').toEqual([
+      human(refused), { text: pendingReport, userAuthored: false }, human(continuation),
+    ]);
+    assertNoReportSideEffects(id, transcript);
+    store.flush();
+    expect.soft(pending(id, RunStore.open(dataDir))).toEqual([]);
+
+    recovery.settle();
+    await inactive(id);
+    const later = await reopen(id, 'Later human follow-up');
+    expect([later.spec.userPrompt, ...followUps(later.sent)].join('\n').match(payloads) ?? []).toEqual([]);
+    expect(pending(id)).toEqual([]);
+  });
+
   it('prepares an actual user follow-up that selects the same skill and PR', async () => {
     const id = await parent();
     const session = sessions(id)[0]!;

@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DispatchPendingReport } from '@open-mercato/cezar-contract';
@@ -24,6 +25,7 @@ const mockPath = fileURLToPath(new URL('./__fixtures__/mock-opencode-report-serv
 type MockEvent = { instance: number } & (
   | { kind: 'boot'; pid: number }
   | { kind: 'reopen'; method: 'GET'; url: string; status: number }
+  | { kind: 'reopen-response'; status: number }
   | { kind: 'create' | 'interrupt' | 'unexpected'; method: string; url: string }
   | { kind: 'prompt'; method: 'POST'; url: string; turn: number; text: string }
   | { kind: 'response'; turn: number; status: number }
@@ -114,15 +116,31 @@ describe('OpenCode dispatch report delivery over HTTP', () => {
     return run?.dispatch?.pendingReports?.map((entry) => entry.report.result) ?? [];
   }
 
+  function deliverReports(runId: string): void {
+    for (const entry of REPORTS.map(pendingReport)) {
+      store.createRun({ id: entry.fromRunId, title: entry.title, workflow: 'quick-task', task: 'child', steps: [] });
+      store.updateRun(entry.fromRunId, {
+        status: 'done', dispatch: { rootRunId: runId, parentRunId: runId, report: entry.report },
+      });
+      manager.notifyQuestionRetired(entry.fromRunId);
+    }
+  }
+
   function transcript(runId: string) {
     return store.readEvents(runId).filter((event) => event.type === 'user-message').map((event) => event.text);
   }
 
-  async function settled(runId: string, instance: number, ended: number): Promise<void> {
-    await expect.poll(() => store.readEvents(runId).filter(({ type }) => type === 'session.ended').length, SHUTDOWN).toBe(ended);
+  async function exited(instance: number): Promise<void> {
     const boot = events(instance).find((event) => event.kind === 'boot');
     expect(boot).toBeDefined();
-    expect(() => process.kill(boot!.pid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
+    await vi.waitFor(() => {
+      expect(() => process.kill(boot!.pid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
+    }, SHUTDOWN);
+  }
+
+  async function settled(runId: string, instance: number, ended: number): Promise<void> {
+    await expect.poll(() => store.readEvents(runId).filter(({ type }) => type === 'session.ended').length, SHUTDOWN).toBe(ended);
+    await exited(instance);
   }
 
   async function retryAndVerify(runId: string, instance: number, alreadyEnded: number, authored: string[]): Promise<void> {
@@ -188,13 +206,7 @@ describe('OpenCode dispatch report delivery over HTTP', () => {
     expect(prompts(2)).toEqual([]);
     expect(prompts(3)).toEqual([]);
 
-    for (const entry of REPORTS.map(pendingReport)) {
-      store.createRun({ id: entry.fromRunId, title: entry.title, workflow: 'quick-task', task: 'child', steps: [] });
-      store.updateRun(entry.fromRunId, {
-        status: 'done', dispatch: { rootRunId: runId, parentRunId: runId, report: entry.report },
-      });
-      manager.notifyQuestionRetired(entry.fromRunId);
-    }
+    deliverReports(runId);
     expect.soft(durableReports(runId), 'local send admission during fallback startup leaves both reports durable').toEqual(REPORTS);
     expect(transcript(runId)).toEqual([HOLD_INSTRUCTION]);
 
@@ -207,5 +219,72 @@ describe('OpenCode dispatch report delivery over HTTP', () => {
     expect(store.readEvents(runId)).toContainEqual(expect.objectContaining({ type: 'lifecycle', message: 'goal achieved — closing session' }));
     expect.soft(durableReports(runId), 'both never-posted reports survive prompt-driven shutdown').toEqual(REPORTS);
     await retryAndVerify(runId, 4, 2, [HOLD_INSTRUCTION]);
+  }, 30_000);
+
+  it('automatically delivers reports received before the missing-session 404 despite first-turn CEZ:DONE', async () => {
+    // Allow only the initial session, failed reopen, fallback and one automatic wake.
+    setup(['done', 'hold-missing', 'hold-fallback-receipt', 'hold-receipt']);
+    const runId = start();
+    await expect.poll(() => prompts(1).length, STARTUP).toBe(1);
+    await settled(runId, 1, 1);
+    await expect.poll(() => manager.isActive(runId), POLL).toBe(false);
+    expect(manager.continueRun(runId, { text: HOLD_INSTRUCTION })).toEqual({ ok: true });
+    await expect.poll(() => events(2).find(({ kind }) => kind === 'reopen'), STARTUP).toMatchObject({
+      method: 'GET', url: '/api/session/ses_reports_1', status: 404,
+    });
+
+    deliverReports(runId);
+    expect(durableReports(runId)).toEqual(REPORTS);
+    expect(events(2).filter(({ kind }) => kind === 'reopen-response')).toEqual([]);
+    expect(prompts(2)).toEqual([]);
+    expect(events(3)).toEqual([]);
+    expect(transcript(runId)).toEqual([HOLD_INSTRUCTION]);
+
+    release('hold-missing');
+    await expect.poll(() => prompts(3).length, STARTUP).toBe(1);
+    expect(events(2).filter(({ kind }) => kind === 'reopen-response')).toMatchObject([{ status: 404 }]);
+    expect(prompts(2)).toEqual([]);
+    await exited(2);
+    expect(prompts(3)[0]).toMatchObject({ method: 'POST', url: '/api/session/ses_reports_3/prompt', turn: 1 });
+    expect(prompts(3)[0]!.text).toContain(HOLD_INSTRUCTION);
+    const fallbackMarkers = reportMarkers(prompts(3)[0]!.text);
+    expect(receipts(3)).toEqual([]);
+    expect(durableReports(runId)).toEqual(REPORTS);
+    release('hold-fallback-receipt');
+    await settled(runId, 3, 2);
+    expect(receipts(3)).toEqual([{ turn: 1, status: 200 }]);
+
+    let lastInstance = 3;
+    if (fallbackMarkers.length === 0) {
+      expect(durableReports(runId)).toEqual(REPORTS);
+      await expect.poll(() => prompts(4).length, {
+        ...STARTUP, message: 'the undelivered reports must trigger an automatic wake',
+      }).toBe(1);
+      expect(prompts(4)[0]).toMatchObject({ method: 'POST', turn: 1 });
+      expect(receipts(4)).toEqual([]);
+      expect(durableReports(runId)).toEqual(REPORTS);
+      expect(reportMarkers(prompts(4)[0]!.text), 'the automatic wake must include both reports in its opening POST').toEqual(REPORTS);
+      release('hold-receipt');
+      await settled(runId, 4, 3);
+      expect(receipts(4)).toEqual([{ turn: 1, status: 200 }]);
+      lastInstance = 4;
+    }
+
+    await expect.poll(() => manager.isActive(runId), POLL).toBe(false);
+    // Give any follow-on scheduler pass a chance to start a redundant report wake.
+    await sleep(500);
+    expect(manager.isActive(runId)).toBe(false);
+    expect(store.getRun(runId)?.status).toBe('done');
+    expect(durableReports(runId)).toEqual([]);
+    expect(transcript(runId)).toEqual([HOLD_INSTRUCTION]);
+    expect(events().filter(({ kind }) => kind === 'boot').map(({ instance }) => instance))
+      .toEqual(lastInstance === 3 ? [1, 2, 3] : [1, 2, 3, 4]);
+    const recoveryPrompts = events().filter((event) => event.kind === 'prompt' && event.instance >= 3);
+    expect(recoveryPrompts.map(({ instance, turn }) => ({ instance, turn })))
+      .toEqual(lastInstance === 3 ? [{ instance: 3, turn: 1 }] : [{ instance: 3, turn: 1 }, { instance: 4, turn: 1 }]);
+    expect(recoveryPrompts.flatMap(({ text }) => reportMarkers(text))).toEqual(REPORTS);
+    expect(store.readEvents(runId).filter((event) => event.type === 'lifecycle' && event.message === 'goal achieved — closing session'))
+      .toHaveLength(lastInstance - 1);
+    expect(events().filter(({ kind }) => kind === 'unexpected')).toEqual([]);
   }, 30_000);
 });

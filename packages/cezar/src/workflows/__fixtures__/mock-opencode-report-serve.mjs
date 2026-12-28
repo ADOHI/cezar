@@ -11,9 +11,9 @@ const plans = JSON.parse(readFileSync(join('.git', 'opencode-plan.json'), 'utf8'
 const prior = existsSync(journal) ? readFileSync(journal, 'utf8').trim().split('\n').map(JSON.parse) : [];
 const instance = prior.filter((entry) => entry.kind === 'boot').length + 1;
 const plan = plans[instance - 1];
-if (!plan) throw new Error(`Unexpected OpenCode instance ${instance}`);
 const log = (entry) => appendFileSync(journal, JSON.stringify({ instance, ...entry }) + '\n');
 log({ kind: 'boot', pid: process.pid });
+if (!plan) throw new Error(`Unexpected OpenCode instance ${instance}`);
 
 const args = process.argv.slice(2);
 if (args[0] !== 'serve') throw new Error('Expected opencode serve');
@@ -56,8 +56,10 @@ const server = createServer(async (req, res) => {
       return;
     }
     if (method === 'GET' && /^\/api\/session\/ses_reports_\d+$/.test(url)) {
-      const status = plan === 'missing' ? 404 : 200;
+      const status = plan === 'missing' || plan === 'hold-missing' ? 404 : 200;
       log({ kind: 'reopen', method, url, status });
+      if (plan === 'hold-missing') await gate();
+      res.once('finish', () => log({ kind: 'reopen-response', status }));
       return answer(res, status, { data: { ...session, id: url.split('/').at(-1) } });
     }
     if (method === 'POST' && url === '/api/session') {
@@ -72,7 +74,7 @@ const server = createServer(async (req, res) => {
       const { text } = JSON.parse(body);
       const turn = ++promptCount;
       log({ kind: 'prompt', method, url, text, turn });
-      if (plan === 'drop-first' || plan === 'hold-receipt') await gate();
+      if (plan === 'drop-first' || plan === 'hold-receipt' || plan === 'hold-fallback-receipt') await gate();
       if (plan === 'drop-first') {
         log({ kind: 'dropped', turn });
         req.socket.destroy();

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, realpathSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -16,12 +16,15 @@ import type { WorkflowDef } from './types.ts';
 
 const fixture = vi.hoisted(() => ({
   beforeStart: undefined as ((spec: AgentRunSpec) => void) | undefined,
+  refuseNext: undefined as ((blocks: ContentBlock[]) => boolean) | undefined,
   sessions: [] as Array<{
     spec: AgentRunSpec;
     attempts: ContentBlock[][];
     sent: ContentBlock[][];
     refuse?: (blocks: ContentBlock[]) => boolean;
     startTurn: () => void;
+    finishTurn: (summary: string) => void;
+    failStartup: (error: Error) => void;
     settle: (summary?: string) => void;
   }>,
 }));
@@ -34,25 +37,36 @@ vi.mock('../core/runner-factory.ts', () => ({
       const sessionId = `fixture-session-${fixture.sessions.length + 1}`;
       let open = true;
       let resolve!: (result: AgentRunResult) => void;
-      const result = new Promise<AgentRunResult>((done) => { resolve = done; });
+      let reject!: (error: Error) => void;
+      const result = new Promise<AgentRunResult>((done, fail) => {
+        resolve = done;
+        reject = fail;
+      });
       const close = () => { open = false; };
       const session: (typeof fixture.sessions)[number] = {
         spec,
         attempts: [],
         sent: [],
+        refuse: fixture.refuseNext,
         startTurn: () => {
           emit({ type: 'session', sessionId });
           options.onUiEvent?.({ type: 'turn.started', turnId: sessionId });
         },
+        finishTurn: (summary) => {
+          emit({ type: 'text', text: summary });
+          emit({ type: 'turn-end' });
+        },
+        failStartup: (error) => {
+          close();
+          reject(error);
+        },
         settle: (summary = '') => {
-          if (summary) {
-            emit({ type: 'text', text: summary });
-            emit({ type: 'turn-end' });
-          }
+          if (summary) session.finishTurn(summary);
           close();
           resolve({ text: summary, tokensUsed: 0, toolCalls: [] });
         },
       };
+      fixture.refuseNext = undefined;
       fixture.sessions.push(session);
       return {
         get open() { return open; },
@@ -150,6 +164,7 @@ describe('deferred delivery and queued report recovery', { timeout: 45_000 }, ()
     vi.mocked(provisionSkills).mockReset().mockResolvedValue([]);
     fixture.sessions.length = 0;
     fixture.beforeStart = undefined;
+    fixture.refuseNext = undefined;
     releasePreparation = undefined;
     releaseCapacity = undefined;
     root = realpathSync(mkdtempSync(join(tmpdir(), 'cez-delivery-restart-')));
@@ -257,6 +272,96 @@ describe('deferred delivery and queued report recovery', { timeout: 45_000 }, ()
       'DEFERRED_LIVE', 'DEFERRED_HEAD', 'DEFERRED_REFUSED', 'DEFERRED_TAIL', 'DEFERRED_DURING',
     ]);
     expect(sessions(id), 'one new session receives the unaccepted suffix').toHaveLength(3);
+  });
+
+  it.each([
+    { outcome: 'refusal', acceptsReplay: false },
+    { outcome: 'acceptance', acceptsReplay: true },
+  ])('accounts for unsent messages at restart after fallback replay $outcome', async ({ acceptsReplay }) => {
+    manager.dispose();
+    semaphore = new WorkspaceSemaphore({ initial: { maxParallel: 2 } });
+    manager = new RunManager(store, root, { semaphore });
+    const report = 'RESTART_SYNTHETIC_REPORT';
+    const deferred = 'RESTART_DEFERRED_HUMAN_INPUT';
+    const appended = 'RESTART_APPENDED_HUMAN_INPUT';
+    const { id } = manager.startRun(work, { task: 'Test interrupted fallback replay', runner: 'codex' });
+    store.updateRun(id, { dispatch: { rootRunId: id } });
+    (await opened(id)).settle();
+    await inactive(id);
+
+    const child = manager.startRun(work, {
+      task: 'Produce a report during resume',
+      runner: 'codex',
+      dispatch: { rootRunId: id, parentRunId: id },
+    });
+    const childSession = await opened(child.id);
+    expect(manager.recordReport(child.id, {
+      status: 'done', result: report, evidence: [], side_effects: [], errors: [], suggestions: [],
+    })).toBe(true);
+
+    const opening = 'Continue the interrupted task';
+    expect(manager.continueRun(id, { text: opening })).toEqual({ ok: true });
+    const resumed = await opened(id, 2);
+    expect(resumed.spec.resume).toBe(true);
+    childSession.settle();
+    await inactive(child.id);
+    expect(sentText(resumed.sent)).toContain(report);
+    expect(store.getRun(id)?.dispatch?.pendingReports).toMatchObject([{ fromRunId: child.id }]);
+
+    fixture.refuseNext = (blocks) => sentText([blocks]).includes(report);
+    resumed.failStartup(new Error('no rollout found for thread fixture-parent'));
+    // The provider has closed, but the fallback has not spawned yet.
+    expect(say(id, deferred)).toBe('deferred');
+    const marker = join(dataDir, 'runs', `${id}.deferred-messages`);
+    expect(readFileSync(marker, 'utf8')).toBe('1');
+
+    const fallback = await opened(id, 3);
+    expect(fallback.spec.resume).toBe(false);
+    expect(fallback.attempts).toHaveLength(1);
+    expect(sentText(fallback.attempts)).toContain(report);
+    expect(fallback.sent).toEqual([]);
+    expect(say(id, appended)).toBe('deferred');
+    expect(fallback.attempts).toHaveLength(1);
+    expect(transcript(id)).toEqual([opening]);
+
+    if (acceptsReplay) {
+      fallback.refuse = undefined;
+      fallback.finishTurn('Ready to receive the queued input.');
+      await vi.waitFor(() => expect(transcript(id)).toEqual([opening, deferred, appended]), wait);
+      expect(fallback.sent).toEqual([
+        [expect.objectContaining({ text: expect.stringContaining(report) })],
+        text(deferred),
+        text(appended),
+      ]);
+      expect(existsSync(marker), 'successful replay clears the restart marker').toBe(false);
+    } else {
+      expect.soft(existsSync(marker) ? readFileSync(marker, 'utf8') : undefined, 'only the two unsent human inputs count').toBe('2');
+      store.flush();
+      for (const file of [join(dataDir, 'runs.json'), join(dataDir, 'runs', `${id}.ndjson`)]) {
+        const persisted = readFileSync(file, 'utf8');
+        expect(persisted).not.toContain(deferred);
+        expect(persisted).not.toContain(appended);
+      }
+    }
+
+    // Leave recovery capacity occupied so a new provider cannot consume anything during the check.
+    releaseCapacity = semaphore.register({ busySlots: () => 2, pump: () => {}, oldestQueuedAt: () => null });
+    const notices = () => store.readEvents(id).flatMap((event) =>
+      event.type === 'lifecycle' && String(event.message).includes('sent while the session was closing could not be delivered')
+        ? [event.message] : []);
+    const expected = acceptsReplay ? []
+      : ['2 messages sent while the session was closing could not be delivered — cezar restarted; send it again'];
+    for (let restart = 1; restart <= 2; restart++) {
+      store.flush();
+      manager.dispose();
+      // Disposal models the crash boundary. Settle the detached mock so it releases its lease.
+      if (restart === 1) fallback.settle();
+      store = RunStore.open(dataDir, { keepLive: true });
+      manager = new RunManager(store, root, { semaphore });
+      await manager.recover();
+      expect.soft(notices(), `loss notices after restart ${restart}`).toEqual(expected);
+      expect(existsSync(marker)).toBe(false);
+    }
   });
 
   it.each(['new', 'edited'] as const)('restores the %s queued human review instruction separately from the child report after restart', async (kind) => {
